@@ -1,6 +1,6 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -11,13 +11,15 @@ READ_DOMAINS = frozenset({
 CONTROL_DOMAINS = frozenset({"light", "switch", "climate"})
 CONFIRM_DOMAINS = frozenset({"climate", "switch"})
 ALLOWED_SERVICES = frozenset({"turn_on", "turn_off", "toggle", "set_temperature"})
-SERVICE_DATA_KEYS = {
-    ("light", "turn_on"): frozenset({"brightness_pct"}),
-    ("climate", "set_temperature"): frozenset({"temperature"}),
+SERVICE_DATA_RULES = {
+    ("light", "turn_on"): {"brightness_pct": (0, 100)},
+    ("climate", "set_temperature"): {"temperature": (5, 30)},
 }
-MIN_SET_TEMPERATURE = 5
-MAX_SET_TEMPERATURE = 30
 ENTITY_ID_PATTERN = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+ENTITY_ID_SCHEMA = {
+    "type": "string",
+    "pattern": r"^[a-z0-9_]+\.[a-z0-9_]+$",
+}
 DEFAULT_OLLAMA_CA_CERT = r"D:\porada-access-ca.crt"
 
 
@@ -31,20 +33,20 @@ def is_valid_entity_id(entity_id):
 @dataclass(frozen=True)
 class Settings:
     ollama_host: str = ""
-    ollama_key: str = ""
+    ollama_key: str = field(default="", repr=False)
     ollama_ca_cert: Optional[str] = None
     model: str = "qwen3:14b"
     ha_url: str = "http://homeassistant:8123"
-    ha_token: str = ""
-    telegram_bot_token: str = ""
+    ha_token: str = field(default="", repr=False)
+    telegram_bot_token: str = field(default="", repr=False)
     telegram_allowed_user_ids: str = ""
     ollama_timeout: int = 120
     ha_timeout: int = 10
     ha_history_timeout: int = 30
     telegram_poll_timeout: int = 25
     max_steps: int = 8
-    max_history_messages: int = 40
-    max_tool_output_chars: int = 6000
+    max_history_turns: int = 20
+    max_tool_output_chars: int = 3500
 
     @classmethod
     def from_env(cls):

@@ -5,7 +5,18 @@ import requests
 from .config import Settings
 
 
-class HomeAssistantUnavailable(RuntimeError):
+class HomeAssistantError(RuntimeError):
+    def __init__(self, error_code, message):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class HomeAssistantUnavailable(HomeAssistantError):
+    def __init__(self, message):
+        super().__init__("home_assistant_unavailable", message)
+
+
+class HomeAssistantAPIError(HomeAssistantError):
     pass
 
 
@@ -23,14 +34,34 @@ def _request(request_function, *args, **kwargs):
 
 
 def _raise_for_status(response):
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as exc:
-        if response.status_code in {502, 503, 504}:
-            raise HomeAssistantUnavailable(
-                "Home Assistant тимчасово недоступний."
-            ) from exc
-        raise
+    if response.ok:
+        return
+
+    status_code = response.status_code
+    if status_code in {502, 503, 504}:
+        raise HomeAssistantUnavailable(
+            "Home Assistant тимчасово недоступний."
+        )
+
+    errors = {
+        401: (
+            "home_assistant_auth_failed",
+            "Home Assistant відхилив токен доступу.",
+        ),
+        400: (
+            "home_assistant_bad_request",
+            "Home Assistant відхилив некоректний запит.",
+        ),
+        500: (
+            "home_assistant_server_error",
+            "Внутрішня помилка Home Assistant.",
+        ),
+    }
+    error_code, message = errors.get(
+        status_code,
+        ("home_assistant_http_error", f"Помилка Home Assistant (HTTP {status_code})."),
+    )
+    raise HomeAssistantAPIError(error_code, message)
 
 
 def get_states(settings: Settings):

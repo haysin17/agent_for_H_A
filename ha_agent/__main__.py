@@ -5,6 +5,14 @@ from .config import Settings
 from .telegram_bot import run_telegram_bot
 
 
+def cli_confirm(domain, service, entity_id, data, entity_name):
+    answer = input(
+        f"  [підтвердження] {domain}.{service} "
+        f"{entity_name} ({entity_id}) {data or ''} (y/n): "
+    )
+    return answer.strip().lower() == "y"
+
+
 def main():
     settings = Settings.from_env()
     settings.validate()
@@ -20,7 +28,16 @@ def main():
         text = input("\nТи: ").strip()
         if not text:
             break
-        print("Агент:", run_agent(text, history, client, settings))
+        print(
+            "Агент:",
+            run_agent(
+                text,
+                history,
+                client,
+                settings,
+                confirmation_callback=cli_confirm,
+            ),
+        )
 
 
 if __name__ == "__main__":

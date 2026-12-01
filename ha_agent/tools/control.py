@@ -1,14 +1,12 @@
 import math
-from typing import Optional
 
 from .. import ha_client
 from ..config import (
     ALLOWED_SERVICES,
     CONFIRM_DOMAINS,
     CONTROL_DOMAINS,
-    MAX_SET_TEMPERATURE,
-    MIN_SET_TEMPERATURE,
-    SERVICE_DATA_KEYS,
+    ENTITY_ID_SCHEMA,
+    SERVICE_DATA_RULES,
     is_valid_entity_id,
 )
 from . import ToolContext, tool
@@ -20,7 +18,7 @@ from . import ToolContext, tool
     {
         "domain": {"type": "string", "enum": sorted(CONTROL_DOMAINS)},
         "service": {"type": "string", "enum": sorted(ALLOWED_SERVICES)},
-        "entity_id": {"type": "string"},
+        "entity_id": {**ENTITY_ID_SCHEMA},
         "data": {"type": "object"},
     },
     ["domain", "service", "entity_id"],
@@ -30,10 +28,9 @@ def call_service(
     service,
     entity_id,
     data=None,
-    context: Optional[ToolContext] = None,
+    *,
+    context: ToolContext,
 ):
-    if context is None:
-        return {"error": "контекст інструмента не налаштовано"}
     if domain not in CONTROL_DOMAINS or service not in ALLOWED_SERVICES:
         return {"error": "дія заборонена"}
     if service == "set_temperature" and domain != "climate":
@@ -44,58 +41,96 @@ def call_service(
         return {"error": "entity_id не відповідає домену"}
     if data is None:
         data = {}
-    if not isinstance(data, dict):
-        return {"error": "data має бути об'єктом"}
 
-    allowed_data_keys = SERVICE_DATA_KEYS.get((domain, service), frozenset())
-    unexpected_keys = set(data) - allowed_data_keys
+    if service == "set_temperature" and "temperature" not in data:
+        return {"error": "temperature є обов'язковим для set_temperature"}
+
+    data_rules = SERVICE_DATA_RULES.get((domain, service), {})
+    unexpected_keys = set(data) - set(data_rules)
     if unexpected_keys:
         return {
             "error": "заборонені параметри data: "
             + ", ".join(sorted(str(key) for key in unexpected_keys))
         }
-    if service == "set_temperature":
-        temperature = data.get("temperature")
+    for key, value in data.items():
+        minimum, maximum = data_rules[key]
         if (
-            isinstance(temperature, bool)
-            or not isinstance(temperature, (int, float))
-            or not math.isfinite(temperature)
-            or not MIN_SET_TEMPERATURE <= temperature <= MAX_SET_TEMPERATURE
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not minimum <= value <= maximum
         ):
             return {
-                "error": (
-                    f"temperature має бути числом від {MIN_SET_TEMPERATURE} "
-                    f"до {MAX_SET_TEMPERATURE}"
-                )
+                "error": f"{key} має бути числом від {minimum} до {maximum}"
             }
-    if "brightness_pct" in data:
-        brightness = data["brightness_pct"]
-        if (
-            isinstance(brightness, bool)
-            or not isinstance(brightness, (int, float))
-            or not math.isfinite(brightness)
-            or not 0 <= brightness <= 100
-        ):
-            return {"error": "brightness_pct має бути числом від 0 до 100"}
 
-    confirmation_callback = (
-        context.confirmation_callback if context is not None else None
+    state = ha_client.get_state(context.settings, entity_id)
+    if state is None:
+        if domain == "climate" and service == "set_temperature":
+            climate_states = [
+                item
+                for item in ha_client.get_states(context.settings)
+                if item["entity_id"].startswith("climate.")
+            ]
+            return {
+                "ok": False,
+                "error_code": "entity_not_found",
+                "error": (
+                    f"Сутність {entity_id} не знайдена. Використай точний "
+                    "entity_id одного з доступних термостатів або уточни кімнату."
+                ),
+                "entities": [
+                    {
+                        "entity_id": item["entity_id"],
+                        "name": (item.get("attributes") or {}).get(
+                            "friendly_name"
+                        ),
+                    }
+                    for item in climate_states[:100]
+                ],
+                "total_available": len(climate_states),
+                "truncated": len(climate_states) > 100,
+            }
+        return {
+            "ok": False,
+            "error": f"Сутність {entity_id} не знайдена.",
+        }
+    entity_name = (
+        state.get("attributes", {}).get("friendly_name") or entity_id
     )
+    previous_state = state.get("state")
+    if previous_state == "unavailable":
+        return {
+            "ok": False,
+            "error": f"{entity_name} зараз недоступний.",
+        }
+
+    confirmation_callback = context.confirmation_callback
     if domain in CONFIRM_DOMAINS:
-        if confirmation_callback is None:
-            answer = input(
-                f"  [підтвердження] {domain}.{service} {entity_id} "
-                f"{data or ''} (y/n): "
-            )
-            if answer.strip().lower() != "y":
-                return {"error": "користувач відхилив дію"}
-        elif not confirmation_callback(domain, service, entity_id, data):
+        if confirmation_callback is None or not confirmation_callback(
+            domain, service, entity_id, data, entity_name
+        ):
             return {"error": "користувач не підтвердив дію"}
 
-    ha_client.call_service(
+    response = ha_client.call_service(
         context.settings,
         domain,
         service,
         {**data, "entity_id": entity_id},
     )
-    return {"ok": True}
+    new_state = next(
+        (
+            item.get("state")
+            for item in response or []
+            if isinstance(item, dict) and item.get("entity_id") == entity_id
+        ),
+        None,
+    )
+    return {
+        "ok": True,
+        "entity_id": entity_id,
+        "name": entity_name,
+        "previous_state": previous_state,
+        "new_state": new_state or previous_state,
+        "changed": new_state is not None,
+    }

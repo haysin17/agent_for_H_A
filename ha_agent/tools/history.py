@@ -1,10 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from html import escape
-from typing import Optional
 
 from .. import ha_client
-from ..config import is_valid_entity_id
+from ..config import ENTITY_ID_SCHEMA, is_valid_entity_id
 from . import Attachment, ToolContext, tool
+from .entities import is_temperature_state
 
 
 def _temperature_chart_svg(points, entity_id, name, unit, start, end):
@@ -66,7 +66,7 @@ def _temperature_chart_svg(points, entity_id, name, unit, start, end):
     "plot_temperature_history",
     "Побудувати графік історії температури для сенсора sensor або термостата climate за останні години. Графік надсилається вкладенням без локального збереження.",
     {
-        "entity_id": {"type": "string"},
+        "entity_id": {**ENTITY_ID_SCHEMA},
         "hours": {"type": "integer", "minimum": 1, "maximum": 168},
     },
     ["entity_id"],
@@ -74,7 +74,8 @@ def _temperature_chart_svg(points, entity_id, name, unit, start, end):
 def plot_temperature_history(
     entity_id,
     hours=24,
-    context: Optional[ToolContext] = None,
+    *,
+    context: ToolContext,
 ):
     if not is_valid_entity_id(entity_id):
         return {"error": "некоректний entity_id"}
@@ -85,9 +86,6 @@ def plot_temperature_history(
                 "для графіка температури потрібен entity_id домену sensor або climate"
             )
         }
-    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= 168:
-        return {"error": "hours має бути цілим числом від 1 до 168"}
-
     current_state = ha_client.get_state(context.settings, entity_id)
     if current_state is None:
         return {"error": "сутність не знайдено"}
@@ -97,11 +95,7 @@ def plot_temperature_history(
         if domain == "climate"
         else current_attributes.get("unit_of_measurement")
     )
-    is_temperature_sensor = (
-        current_attributes.get("device_class") == "temperature"
-        or unit in {"°C", "°F", "K", "C", "F"}
-    )
-    if domain == "sensor" and not is_temperature_sensor:
+    if domain == "sensor" and not is_temperature_state(current_state):
         return {"error": "ця sensor-сутність не позначена як температура"}
     if domain == "climate" and "current_temperature" not in current_attributes:
         return {"error": "у climate-сутності немає поточної температури"}
@@ -135,22 +129,27 @@ def plot_temperature_history(
             continue
         if point_time.tzinfo is None:
             point_time = point_time.replace(tzinfo=timezone.utc)
-        points.append((max(point_time, start), value))
+        points.append((min(max(point_time, start), end), value))
 
     if not points:
         return {"error": "в історії немає числових значень температури за цей період"}
 
     points.sort(key=lambda point: point[0])
+    point_count = len(points)
+    minimum = min(value for _, value in points)
+    maximum = max(value for _, value in points)
+    points.append((end, points[-1][1]))
     name = current_attributes.get("friendly_name", entity_id)
     chart_svg = _temperature_chart_svg(
         points, entity_id, name, unit, start, end
     )
-    minimum = min(value for _, value in points)
-    maximum = max(value for _, value in points)
-    caption = f"Графік температури: {len(points)} точок, {minimum}–{maximum} {unit}."
+    caption = (
+        f"Графік температури: {point_count} точок, "
+        f"{minimum:.1f}–{maximum:.1f} {unit}."
+    )
     return {
         "ok": True,
-        "points": len(points),
+        "points": point_count,
         "unit": unit,
         "minimum": minimum,
         "maximum": maximum,

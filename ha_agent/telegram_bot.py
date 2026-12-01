@@ -1,4 +1,5 @@
 from collections import deque
+from functools import partial
 from io import BytesIO
 import json
 import secrets
@@ -107,7 +108,9 @@ class TelegramBot:
         self.pending_updates.extend(updates[1:])
         return updates[0]
 
-    def confirm_action(self, chat_id, user_id, domain, service, entity_id, data):
+    def confirm_action(
+        self, chat_id, user_id, domain, service, entity_id, data, entity_name=None
+    ):
         confirmation_token = secrets.token_urlsafe(8)
         expected_answers = {
             f"confirm:yes:{confirmation_token}": True,
@@ -125,9 +128,14 @@ class TelegramBot:
                 },
             ]]
         }
+        target = (
+            f"{entity_name} ({entity_id})"
+            if entity_name
+            else entity_id
+        )
         confirmation_message = self.send_message(
             chat_id,
-            f"Підтвердити дію {domain}.{service} для {entity_id}?\n"
+            f"Підтвердити дію {domain}.{service} для {target}?\n"
             f"Параметри: {json.dumps(data, ensure_ascii=False)}",
             reply_markup=markup,
         )
@@ -228,14 +236,10 @@ def run_telegram_bot(settings, client):
                 history,
                 client,
                 settings,
-                confirmation_callback=lambda domain, service, entity_id, data: (
-                    bot.confirm_action(
-                        chat_id, user_id, domain, service, entity_id, data
-                    )
+                confirmation_callback=partial(
+                    bot.confirm_action, chat_id, user_id
                 ),
-                attachment_callback=lambda attachment: bot.send_attachment(
-                    chat_id, attachment
-                ),
+                attachment_callback=partial(bot.send_attachment, chat_id),
             )
             bot.send_message(chat_id, answer)
         except Exception as exc:

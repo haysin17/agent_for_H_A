@@ -1,4 +1,5 @@
 import json
+import ssl
 
 import ollama
 
@@ -10,56 +11,65 @@ SYSTEM = (
     "Спершу дізнавайся стан через інструменти, не вгадуй. Якщо не знаєш entity_id, "
     "використай list_entities. Не вигадуй сутності. Для камер перевіряй лише стан сутності; "
     "не стверджуй, що відео чи зображення працює, якщо їх окремо не перевірено. "
+    "На загальне питання про камери один раз викликай list_entities з domain=camera "
+    "без search і перелічуй знайдені назви; не шукай слова «камера» чи «камери» "
+    "всередині домену. Якщо список порожній, перевір його без search ще раз, перш ніж "
+    "казати, що камер немає; якщо truncated=true, повідом про неповний список. "
     "На питання про доступність Home Assistant завжди викликай check_ha_connection і "
     "відповідай за результатом саме цієї перевірки, а не за попередніми повідомленнями. "
-    "Для поточних температур використовуй list_temperature_entities. Для всієї оселі "
+    "Для температур використовуй list_temperature_entities: current_temperature — "
+    "фактичне вимірювання, target_temperature — задана температура термостата, "
+    "target_temperature_low/high — межі заданого діапазону. Ніколи не підміняй задану "
+    "температуру фактичною і не називай їх однаковими. Якщо target_temperature відсутня, "
+    "скажи, що задане значення недоступне; звичайні sensor мають лише фактичне значення. "
+    "Коли питають обидві, звітуй про кожну лише з відповідного поля. Для всієї оселі "
     "викликай без search; для кімнати передавай назву тією самою мовою і словами, якими "
-    "її назвав користувач, не перекладай. Якщо пошук кімнати порожній, повтори без search "
-    "і зістав доступні назви; якщо truncated=true, не роби висновок, що сутності немає. "
+    "її назвав користувач, не перекладай. Якщо search_matched=false, entities містить "
+    "повний список без фільтра: використовуй його для всього дому, а для конкретної "
+    "кімнати зістав назви або попроси уточнення. Якщо список порожній, перевір sensor і "
+    "climate через list_entities перед висновком, що температурних сутностей немає. "
+    "Якщо truncated=true, не роби висновок, що сутності немає. "
     "Для графіка температури використовуй plot_temperature_history; якщо сенсор невідомий, "
     "спершу знайди його через list_entities. Якщо питають про погоду, температуру надворі "
     "або прогноз — використовуй get_weather, а не шукай термостат у climate. Якщо entity_id "
-    "погоди невідомий, знайди його через list_entities з domain weather. Якщо питають про "
-    "задану температуру термостата, шукай відповідну climate-сутність. Для рішень щодо "
+    "погоди невідомий, знайди його через list_entities з domain weather. Якщо інструмент "
+    "повернув кілька погодних сутностей, попроси користувача вибрати одну; не вгадуй. "
+    "Якщо питають про "
+    "задану температуру термостата або змінити її, щоразу знайди актуальну climate-сутність "
+    "через list_entities з domain=climate; не покладайся лише на попередню відповідь. "
+    "Якщо пошук кімнати повернув search_matched=false, entities містить усі climate-сутності: "
+    "зістав їхні назви й entity_id, не вигадуй ID. Якщо відповідність кімнаті неочевидна "
+    "або є кілька варіантів, попроси уточнення; не кажи, що термостата немає, поки не "
+    "перевірив повний список. Ніколи не вигадуй entity_id у call_service. Якщо він повернув "
+    "error_code=entity_not_found зі списком entities, вибери лише точний ID зі списку за "
+    "назвою кімнати і повтори дію; якщо відповідність неочевидна, перепитай користувача. "
+    "Для рішень щодо "
     "опалення спершу перевір поточну погоду й погодинний прогноз через get_weather. "
     "Якщо інструмент повернув error_code=home_assistant_unavailable, прямо скажи, що "
     "зараз немає зв'язку з Home Assistant; не вигадуй стан і не стверджуй, що дія "
-    "виконана. Запропонуй спробувати пізніше."
+    "виконана. Запропонуй спробувати пізніше. Для call_service повідомляй про успіх "
+    "лише якщо ok=true; changed=false означає, що пристрій уже мав потрібний стан, "
+    "а не помилку. Якщо ok=false, поясни, що дія не виконана або сутність недоступна. "
+    "Якщо error_code=home_assistant_auth_failed, скажи, що HA відхилив токен і його "
+    "потрібно перевірити; не показуй URL чи секрети."
 )
 OLLAMA_TOOLS = ollama_tools()
 
 
 def build_client(settings):
+    verify = ssl.create_default_context(cafile=settings.ollama_ca_cert)
     return ollama.Client(
         host=settings.ollama_host,
         headers={"Authorization": f"Bearer {settings.ollama_key}"},
-        verify=settings.ollama_ca_cert or True,
+        verify=verify,
         timeout=settings.ollama_timeout,
     )
 
 
-def _message_role(message):
-    if isinstance(message, dict):
-        return message.get("role")
-    return getattr(message, "role", None)
-
-
-def trim_history(history, max_messages):
-    if len(history) <= max_messages:
-        return
-    start = max(1, len(history) - max_messages + 1)
-    while start < len(history) and _message_role(history[start]) != "user":
-        start += 1
-    if start == len(history):
-        start = max(
-            (
-                index for index, message in enumerate(history)
-                if _message_role(message) == "user"
-            ),
-            default=len(history),
-        )
-    if start > 1:
-        del history[1:start]
+def trim_history(history, max_turns):
+    excess = (len(history) - 1) // 2 - max_turns
+    if excess > 0:
+        del history[1:1 + 2 * excess]
 
 
 def _serialize_tool_output(output, max_chars):
@@ -68,20 +78,39 @@ def _serialize_tool_output(output, max_chars):
         return serialized
     original_chars = len(serialized)
 
-    if isinstance(output, dict) and isinstance(output.get("entities"), list):
-        compact_output = {
-            **output,
-            "entities": list(output["entities"]),
-            "truncated": True,
-        }
-        while True:
-            compact_output["returned"] = len(compact_output["entities"])
-            serialized = json.dumps(compact_output, ensure_ascii=False)
-            if len(serialized) <= max_chars or not compact_output["entities"]:
-                break
-            compact_output["entities"].pop()
-        if len(serialized) <= max_chars:
-            return serialized
+    if isinstance(output, dict):
+        list_keys = [
+            key for key, value in output.items() if isinstance(value, list)
+        ]
+        if list_keys:
+            compact_output = {
+                **output,
+                **{key: list(output[key]) for key in list_keys},
+                **{
+                    f"{key}_returned": len(output[key])
+                    for key in list_keys
+                },
+            }
+            while True:
+                serialized = json.dumps(compact_output, ensure_ascii=False)
+                if len(serialized) <= max_chars:
+                    return serialized
+
+                largest_list = max(
+                    list_keys,
+                    key=lambda key: len(compact_output[key]),
+                )
+                if not compact_output[largest_list]:
+                    break
+                compact_output[largest_list].pop()
+                compact_output["truncated"] = True
+                compact_output[f"{largest_list}_returned"] = len(
+                    compact_output[largest_list]
+                )
+                if largest_list == "entities":
+                    compact_output["returned"] = len(
+                        compact_output[largest_list]
+                    )
 
     return json.dumps(
         {
@@ -115,8 +144,9 @@ def run_agent(
 ):
     if not history:
         history.append({"role": "system", "content": SYSTEM})
-    trim_history(history, settings.max_history_messages)
-    history.append({"role": "user", "content": user_text})
+    trim_history(history, settings.max_history_turns)
+    user_message = {"role": "user", "content": user_text}
+    turn_messages = [*history, user_message]
     context = ToolContext(
         settings=settings,
         confirmation_callback=confirmation_callback,
@@ -125,15 +155,21 @@ def run_agent(
     for _ in range(settings.max_steps):
         response = client.chat(
             model=settings.model,
-            messages=history,
+            messages=turn_messages,
             tools=OLLAMA_TOOLS,
-            options={"temperature": 0, "num_ctx": 8192},
+            options={"temperature": 0.6, "num_ctx": 8192},
+            think=False,
         )
         message = response.message
-        history.append(message)
+        turn_messages.append(message)
 
         if not message.tool_calls:
-            return message.content
+            answer = message.content or ""
+            history.extend((
+                user_message,
+                {"role": "assistant", "content": answer},
+            ))
+            return answer
 
         for call in message.tool_calls:
             name = call.function.name
@@ -144,11 +180,13 @@ def run_agent(
                 output = deliver_attachment(output, attachment_callback)
             except Exception as exc:
                 output = {"error": str(exc)}
-            history.append({
+            turn_messages.append({
                 "role": "tool",
                 "tool_name": name,
                 "content": _serialize_tool_output(
                     output, settings.max_tool_output_chars
                 ),
             })
-    return "Досягнуто ліміт кроків, зупиняюсь."
+    answer = "Досягнуто ліміт кроків, зупиняюсь."
+    history.extend((user_message, {"role": "assistant", "content": answer}))
+    return answer

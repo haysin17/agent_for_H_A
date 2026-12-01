@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from ..ha_client import HomeAssistantUnavailable
+import jsonschema
+
 from ..config import Settings
+from ..ha_client import HomeAssistantError
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ def tool(name, description, properties, required=()):
                 "type": "object",
                 "properties": properties,
                 "required": list(required),
+                "additionalProperties": False,
             },
         }
         return function
@@ -61,20 +64,23 @@ def invoke_tool(name, arguments, context):
     if not isinstance(arguments, dict):
         return {"error": "аргументи інструмента мають бути об'єктом"}
 
-    schema = definition["schema"]
-    extra_args = set(arguments) - set(schema["properties"])
-    missing_args = set(schema.get("required", [])) - set(arguments)
-    if extra_args or missing_args:
+    try:
+        jsonschema.validate(instance=arguments, schema=definition["schema"])
+    except jsonschema.ValidationError as exc:
+        invalid_path = ".".join(str(part) for part in exc.absolute_path)
         return {
-            "error": "некоректні аргументи інструмента",
-            "unexpected": sorted(extra_args),
-            "missing": sorted(missing_args),
+            "error_code": "invalid_tool_arguments",
+            "error": (
+                "Некоректні аргументи інструмента"
+                + (f": {invalid_path}" if invalid_path else ".")
+            ),
+            "details": exc.message[:200],
         }
     try:
         return definition["function"](**arguments, context=context)
-    except HomeAssistantUnavailable as exc:
+    except HomeAssistantError as exc:
         return {
-            "error_code": "home_assistant_unavailable",
+            "error_code": exc.error_code,
             "error": str(exc),
         }
 
