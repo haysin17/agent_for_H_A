@@ -890,6 +890,95 @@ def test_agent_returns_model_response_after_home_assistant_disconnect():
     assert all(isinstance(message, dict) for message in history)
 
 
+def test_agent_checks_climate_entities_before_setting_temperature():
+    def make_call(entity_id):
+        return SimpleNamespace(
+            function=SimpleNamespace(
+                name="call_service",
+                arguments={
+                    "domain": "climate",
+                    "service": "set_temperature",
+                    "entity_id": entity_id,
+                    "data": {"temperature": 18},
+                },
+            )
+        )
+
+    responses = [
+        SimpleNamespace(
+            message=SimpleNamespace(
+                role="assistant",
+                content="",
+                tool_calls=[make_call("climate.bathroom")],
+            )
+        ),
+        SimpleNamespace(
+            message=SimpleNamespace(
+                role="assistant",
+                content="",
+                tool_calls=[make_call("climate.tdeg_vanna")],
+            )
+        ),
+        SimpleNamespace(
+            message=SimpleNamespace(
+                role="assistant",
+                content="Температуру у ванній встановлено на 18 °C.",
+                tool_calls=[],
+            )
+        ),
+    ]
+
+    class FakeClient:
+        def __init__(self):
+            self.messages = []
+
+        def chat(self, **kwargs):
+            self.messages.append(list(kwargs["messages"]))
+            return responses.pop(0)
+
+    client = FakeClient()
+    climate_state = {
+        "entity_id": "climate.tdeg_vanna",
+        "state": "heat",
+        "attributes": {"friendly_name": "Термостат ванної"},
+    }
+    history = []
+    with patch.object(
+        ha_client,
+        "get_states",
+        return_value=[climate_state],
+    ) as get_states, patch.object(
+        ha_client,
+        "get_state",
+        return_value=climate_state,
+    ) as get_state, patch.object(
+        ha_client,
+        "call_service",
+        return_value=[{"entity_id": "climate.tdeg_vanna", "state": "heat"}],
+    ) as call_service:
+        answer = run_agent(
+            "Встанови у ванній 18 градусів.",
+            history,
+            client,
+            Settings(ha_url="http://ha", ha_token="test-token"),
+            confirmation_callback=lambda *_: True,
+        )
+
+    assert answer == "Температуру у ванній встановлено на 18 °C."
+    get_states.assert_called_once()
+    get_state.assert_called_once_with(
+        Settings(ha_url="http://ha", ha_token="test-token"),
+        "climate.tdeg_vanna",
+    )
+    call_service.assert_called_once_with(
+        Settings(ha_url="http://ha", ha_token="test-token"),
+        "climate",
+        "set_temperature",
+        {"temperature": 18, "entity_id": "climate.tdeg_vanna"},
+    )
+    assert "climate_entities_required" in client.messages[1][-1]["content"]
+
+
 def test_agent_timeout_does_not_store_orphaned_user_messages():
     class FailedClient:
         def __init__(self):

@@ -151,6 +151,7 @@ def run_agent(
         settings=settings,
         confirmation_callback=confirmation_callback,
     )
+    climate_entities_verified = False
 
     for _ in range(settings.max_steps):
         response = client.chat(
@@ -176,7 +177,41 @@ def run_agent(
             arguments = dict(call.function.arguments)
             print(f"  [tool] {name} {json.dumps(arguments, ensure_ascii=False)}")
             try:
-                output = invoke_tool(name, arguments, context)
+                is_temperature_change = (
+                    name == "call_service"
+                    and arguments.get("domain") == "climate"
+                    and arguments.get("service") == "set_temperature"
+                )
+                is_climate_entity_lookup = (
+                    name == "list_entities"
+                    and arguments.get("domain") == "climate"
+                )
+                if is_temperature_change and not climate_entities_verified:
+                    print('  [tool] list_entities {"domain": "climate"}')
+                    entities = invoke_tool(
+                        "list_entities",
+                        {"domain": "climate"},
+                        context,
+                    )
+                    climate_entities_verified = "error" not in entities
+                    output = {
+                        "ok": False,
+                        "error_code": "climate_entities_required",
+                        "error": (
+                            "Дію не виконано: спочатку перевірено актуальні "
+                            "climate-сутності. Обери entity_id точно зі списку; "
+                            "якщо відповідність кімнаті неочевидна, уточни її."
+                        ),
+                        **entities,
+                    }
+                else:
+                    output = invoke_tool(name, arguments, context)
+                    if (
+                        is_climate_entity_lookup
+                        and isinstance(output, dict)
+                        and "error" not in output
+                    ):
+                        climate_entities_verified = True
                 output = deliver_attachment(output, attachment_callback)
             except Exception as exc:
                 output = {"error": str(exc)}
