@@ -222,15 +222,14 @@ def run_telegram_bot(settings, client):
             continue
         history = histories.setdefault((chat_id, user_id), [])
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
-        if command == "/start":
-            bot.send_message(chat_id, "Привіт! Напиши запит до агента Home Assistant.")
-            continue
-        if command == "/reset":
-            histories[(chat_id, user_id)] = []
-            bot.send_message(chat_id, "Історію розмови очищено.")
-            continue
-
         try:
+            if command == "/start":
+                bot.send_message(chat_id, "Привіт! Напиши запит до агента Home Assistant.")
+                continue
+            if command == "/reset":
+                history.clear()
+                bot.send_message(chat_id, "Історію розмови очищено.")
+                continue
             answer = run_agent(
                 text,
                 history,

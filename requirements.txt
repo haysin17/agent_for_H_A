@@ -1,4 +1,5 @@
 ollama>=0.6.3
+httpx
 requests>=2.34.2
 jsonschema>=4.22
 pytest>=8.0

@@ -5,9 +5,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
-from ha_agent import agent, ha_client
+from ha_agent import __main__ as cli
+from ha_agent import agent, ha_client, telegram_bot
 from ha_agent.__main__ import cli_confirm
 from ha_agent.agent import (
     _serialize_tool_output,
@@ -359,15 +361,16 @@ def test_cli_confirmation_callback_interprets_input(monkeypatch, answer, expecte
     ) is expected
 
 
-def test_service_call_reports_when_home_assistant_changed_no_state():
+@pytest.mark.parametrize("response", [[], [{"entity_id": "light.other", "state": "on"}]])
+def test_service_call_reports_unconfirmed_state(response):
     state = {
-        "state": "on",
+        "state": "off",
         "attributes": {"friendly_name": "Світло у вітальні"},
     }
     with patch.object(
         ha_client, "get_state", return_value=state
     ), patch.object(
-        ha_client, "call_service", return_value=[]
+        ha_client, "call_service", return_value=response
     ):
         result = invoke_tool(
             "call_service",
@@ -383,9 +386,9 @@ def test_service_call_reports_when_home_assistant_changed_no_state():
         "ok": True,
         "entity_id": "light.living_room",
         "name": "Світло у вітальні",
-        "previous_state": "on",
-        "new_state": "on",
-        "changed": False,
+        "previous_state": "off",
+        "new_state": None,
+        "changed": None,
     }
 
 
@@ -453,7 +456,6 @@ def test_confirmation_receives_friendly_name_and_changed_count():
 
     assert result == {
         "ok": True,
-        "changed": 1,
         "entity_id": "switch.heater",
         "name": "Обігрівач у спальні",
         "previous_state": "off",
@@ -996,6 +998,48 @@ def test_agent_timeout_does_not_store_orphaned_user_messages():
 
     assert [message["role"] for message in history] == ["system"]
     assert client.users == ["first request", "second request"]
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("timeout"), ConnectionError()])
+def test_cli_continues_after_connection_failure(monkeypatch, capsys, failure):
+    settings = Settings(ollama_host="http://local", ollama_key="test", ha_token="test")
+    monkeypatch.setattr(Settings, "from_env", lambda: settings)
+    prompts = iter(["перший запит", "другий запит", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(prompts))
+    with patch.object(cli, "build_client") as build:
+        chat = build.return_value.chat
+        chat.side_effect = [
+            failure,
+            SimpleNamespace(message=SimpleNamespace(content="Друга відповідь", tool_calls=[])),
+        ]
+        cli.main()
+
+    output = capsys.readouterr().out
+    assert "Збій зв’язку з Ollama" in output
+    assert "Друга відповідь" in output
+    assert [call.kwargs["messages"][1]["content"] for call in chat.call_args_list] == [
+        "перший запит", "другий запит",
+    ]
+
+
+@pytest.mark.parametrize("command", ["/start", "/reset"])
+def test_telegram_continues_after_command_reply_fails(command):
+    settings = Settings(telegram_bot_token="token", telegram_allowed_user_ids="42")
+    sender = {"chat": {"type": "private", "id": 42}, "from": {"id": 42}}
+    with patch.object(telegram_bot, "TelegramBot", autospec=True) as bot_class, patch.object(
+        telegram_bot, "run_agent", return_value="Друга відповідь"
+    ):
+        bot = bot_class.return_value
+        bot.allowed_user_ids = {42}
+        bot.next_update.side_effect = [
+            {"message": {**sender, "text": command}},
+            {"message": {**sender, "text": "другий запит"}},
+            KeyboardInterrupt(),
+        ]
+        bot.send_message.side_effect = [RuntimeError("send failed"), None, None]
+        with pytest.raises(KeyboardInterrupt):
+            telegram_bot.run_telegram_bot(settings, object())
+        bot.send_message.assert_called_with(42, "Друга відповідь")
 
 
 def test_agent_uses_qwen3_sampling_without_thinking():

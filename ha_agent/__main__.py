@@ -1,5 +1,7 @@
 """Entrypoint: run with `python -m ha_agent` after setting environment variables."""
 
+from httpx import TransportError
+
 from .agent import build_client, run_agent
 from .config import Settings
 from .telegram_bot import run_telegram_bot
@@ -28,16 +30,18 @@ def main():
         text = input("\nТи: ").strip()
         if not text:
             break
-        print(
-            "Агент:",
-            run_agent(
+        try:
+            answer = run_agent(
                 text,
                 history,
                 client,
                 settings,
                 confirmation_callback=cli_confirm,
-            ),
-        )
+            )
+        except (TransportError, ConnectionError, TimeoutError):
+            print("Збій зв’язку з Ollama. Якщо запит містив команду, перевір стан пристрою.")
+            continue
+        print("Агент:", answer)
 
 
 if __name__ == "__main__":

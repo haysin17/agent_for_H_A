@@ -44,6 +44,8 @@ def list_entities(domain, search=None, *, context: ToolContext):
         state for state in ha_client.get_states(context.settings)
         if state["entity_id"].startswith(domain + ".")
     ]
+    states = all_states
+    metadata = {}
     if search:
         needle = _normalize_search(search)
         states = [
@@ -54,23 +56,9 @@ def list_entities(domain, search=None, *, context: ToolContext):
             )
         ]
         if not states:
-            return {
-                "entities": [
-                    {
-                        "entity_id": state["entity_id"],
-                        "state": state["state"],
-                        "name": state["attributes"].get("friendly_name"),
-                    }
-                    for state in all_states[:100]
-                ],
-                "truncated": len(all_states) > 100,
-                "total_matching": 0,
-                "total_available": len(all_states),
-                "search_matched": False,
-            }
-    else:
-        states = all_states
+            metadata = {"total_available": len(all_states), "search_matched": False}
 
+    visible_states = states or all_states
     return {
         "entities": [
             {
@@ -78,10 +66,11 @@ def list_entities(domain, search=None, *, context: ToolContext):
                 "state": state["state"],
                 "name": state["attributes"].get("friendly_name"),
             }
-            for state in states[:100]
+            for state in visible_states[:100]
         ],
-        "truncated": len(states) > 100,
+        "truncated": len(visible_states) > 100,
         "total_matching": len(states),
+        **metadata,
     }
 
 

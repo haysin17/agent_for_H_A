@@ -131,6 +131,6 @@ def call_service(
         "entity_id": entity_id,
         "name": entity_name,
         "previous_state": previous_state,
-        "new_state": new_state or previous_state,
-        "changed": new_state is not None,
+        "new_state": new_state,
+        "changed": True if new_state is not None else None,
     }
