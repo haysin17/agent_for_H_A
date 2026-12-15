@@ -2,6 +2,7 @@ import json
 import logging
 import ssl
 from collections.abc import Callable
+from time import perf_counter
 
 import ollama
 
@@ -87,6 +88,8 @@ def deliver_attachment(output: dict, callback: Callable[[Attachment], object] | 
 def _stop_reason(result: dict) -> str | None:
     if result.get("error_code") in {"climate_entities_required", "entity_not_found"}:
         return None
+    if result.get("error_code") == "invalid_tool_arguments":
+        return "Уточни, будь ласка, пристрій і параметри дії. Для кожного пристрою вкажи окремий entity_id."
     if not result["ok"]:
         return result["error"]
     if result["confirmed"] is not True:
@@ -100,7 +103,10 @@ def _stop_reason(result: dict) -> str | None:
 def _run_tools(calls, messages: list, context: ToolContext, attachment_callback) -> str | None:
     pending_ids = None
     calls = list(calls)
+    if context.tool_calls + len(calls) > context.settings.max_tool_calls:
+        return "Вичерпано ліміт викликів інструментів. Поточний пакет пропущено. Попередні дії могли виконатися."
     for index, call in enumerate(calls):
+        context.tool_calls += 1
         name = call.function.name
         arguments = dict(call.function.arguments)
         try:
@@ -145,6 +151,7 @@ def run_agent(
     confirmation_callback: Callable[..., bool] | None = None,
     attachment_callback: Callable[[Attachment], object] | None = None,
 ) -> str:
+    started = perf_counter()
     if not history:
         history.append({"role": "system", "content": SYSTEM})
     trim_history(history, settings.max_history_turns)
@@ -152,10 +159,13 @@ def run_agent(
     turn_messages = [*history, user_message]
     context = ToolContext(
         settings=settings,
+        user_text=user_text,
         confirmation_callback=confirmation_callback,
     )
 
+    steps = 0
     for _ in range(settings.max_steps):
+        steps += 1
         response = client.chat(
             model=settings.model,
             messages=turn_messages,
@@ -178,5 +188,12 @@ def run_agent(
             break
     else:
         answer = "Досягнуто ліміт кроків, зупиняюсь."
+    logger.info(
+        "Запит завершено за %.2f с, звернень до моделі %d, викликів інструментів %d, спроб запису %d",
+        perf_counter() - started,
+        steps,
+        context.tool_calls,
+        len(context.attempted_writes),
+    )
     history.extend((user_message, {"role": "assistant", "content": answer}))
     return answer

@@ -84,7 +84,7 @@ def test_duplicate_toggle_in_batch():
             ha_client, "call_service", return_value=[{"entity_id": "light.room", "state": "on"}]
         ) as post,
     ):
-        run_agent("toggle", [], client, Settings())
+        run_agent("toggle light.room", [], client, Settings())
     post.assert_called_once()
 
 
@@ -102,7 +102,9 @@ def test_lookup_must_be_visible_before_write(same_batch):
         patch.object(ha_client, "get_state", return_value=THERMOSTAT),
         patch.object(ha_client, "call_service", return_value=[]) as post,
     ):
-        answer = run_agent("set", [], client, Settings(), confirmation_callback=confirm)
+        answer = run_agent(
+            "set climate.room", [], client, Settings(), confirmation_callback=confirm
+        )
     assert "не змінено" in answer
     confirm.assert_not_called()
     post.assert_not_called()
@@ -116,7 +118,9 @@ def test_unconfirmed_write_cannot_be_reported_as_success():
         patch.object(ha_client, "get_state", return_value=THERMOSTAT),
         patch.object(ha_client, "call_service", return_value=[THERMOSTAT]),
     ):
-        answer = run_agent("set", [], client, Settings(), confirmation_callback=lambda *_: True)
+        answer = run_agent(
+            "set climate.room", [], client, Settings(), confirmation_callback=lambda *_: True
+        )
     assert "не підтверджено" in answer
 
 
@@ -178,7 +182,7 @@ def test_timeout_stops_agent_before_next_write():
         patch.object(ha_client, "get_state", return_value={"state": "on"}),
         patch.object(ha_client.requests, "post", side_effect=ha_client.requests.Timeout()) as post,
     ):
-        answer = run_agent("toggle", [], client, Settings())
+        answer = run_agent("toggle light.room", [], client, Settings())
     assert "невідомий" in answer
     post.assert_called_once()
     client.chat.assert_called_once()
@@ -194,7 +198,7 @@ def test_rejection_cannot_be_overridden_by_model(unavailable):
         patch.object(ha_client, "get_state", return_value=state),
         patch.object(ha_client, "call_service", side_effect=error) as post,
     ):
-        answer = run_agent("toggle", [], client, Settings())
+        answer = run_agent("toggle light.room", [], client, Settings())
     assert ("недоступний" if unavailable else "відхилив") in answer
     client.chat.assert_called_once()
     assert post.call_count == int(not unavailable)
@@ -209,7 +213,7 @@ def test_skipped_commands_are_reported():
         patch.object(ha_client, "get_state", return_value={"state": "on"}),
         patch.object(ha_client, "call_service", return_value=[]) as post,
     ):
-        answer = run_agent("toggle two", [], client, Settings())
+        answer = run_agent("toggle light.room light.second", [], client, Settings())
     assert "light.room" in answer
     assert "пропущено" in answer
     post.assert_called_once()

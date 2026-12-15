@@ -1,3 +1,5 @@
+import re
+
 from .. import ha_client
 from ..config import (
     ALLOWED_SERVICES,
@@ -7,7 +9,7 @@ from ..config import (
     SERVICE_DATA_RULES,
     is_valid_entity_id,
 )
-from .entities import list_entities
+from .entities import list_entities, room_names
 from .registry import ToolContext, tool
 
 
@@ -41,6 +43,38 @@ def _validate_command(domain: str, service: str, entity_id: str, data: dict) -> 
             return {"error": f"{key} має бути числом від {minimum} до {maximum}"}
 
     return None
+
+
+def _check_target(domain: str, entity_id: str, context: ToolContext) -> dict | None:
+    text = context.user_text.casefold()
+    if not text:
+        return None
+    explicit = set(re.findall(r"\b(?:climate|light|switch)\.[a-z0-9_]+\b", text))
+    if entity_id in explicit:
+        return None
+    rooms = room_names(text)
+    named = set()
+    candidates = {}
+    for state in context.states():
+        key = state["entity_id"]
+        if key.startswith(domain + "."):
+            name = (state.get("attributes") or {}).get("friendly_name") or ""
+            candidates[key] = room_names(f"{key} {name}")
+            if name and re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", text):
+                named.add(key)
+    target_rooms = rooms & candidates.get(entity_id, set())
+    matches = [
+        key for key, locations in candidates.items() if not rooms or target_rooms & locations
+    ]
+    if not explicit and (matches == [entity_id] if rooms else named == {entity_id}):
+        return None
+    choices = ", ".join((matches or list(candidates))[:6])
+    return {
+        "ok": False,
+        "error_code": "target_ambiguous",
+        "error": "Уточни, будь ласка, яким пристроєм керувати. Вкажи точний entity_id"
+        + (f" із переліку {choices}." if choices else "."),
+    }
 
 
 def _check_thermostat(entity_id: str, context: ToolContext) -> dict | None:
@@ -124,6 +158,7 @@ def _execute(
     context: ToolContext, domain: str, service: str, entity_id: str, data: dict, state: dict
 ) -> dict:
     context.attempted_writes.add(entity_id)
+    context.clear_states()
     try:
         response = ha_client.call_service(
             context.settings, domain, service, {**data, "entity_id": entity_id}
@@ -192,8 +227,12 @@ def call_service(
         if error:
             return error
 
+    error = _check_target(domain, entity_id, context)
+    if error:
+        return error
     state = ha_client.get_state(context.settings, entity_id)
     if state is None:
+        context.clear_states()
         return _missing_entity(service, entity_id, context)
     name = (state.get("attributes") or {}).get("friendly_name") or entity_id
     if state.get("state") == "unavailable":

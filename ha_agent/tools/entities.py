@@ -33,8 +33,34 @@ SAFE_ATTRIBUTES = {
 }
 
 
+ROOMS = {
+    "вітальня": "вітальня вітальні вітальню зал зала залі залу livingroom",
+    "кухня": "кухня кухні кухню kitchen",
+    "спальня": "спальня спальні спальню bedroom",
+    "ванна": "ванна ванній ванної ванну bathroom",
+    "дитяча": "дитяча дитячій дитячої дитячу nursery",
+    "кабінет": "кабінет кабінеті кабінету office",
+    "коридор": "коридор коридорі коридору corridor",
+    "гараж": "гараж гаражі гаража garage",
+    "балкон": "балкон балконі балкона balcony",
+}
+ROOM_ALIASES = {alias: room for room, aliases in ROOMS.items() for alias in aliases.split()}
+
+
+def room_names(text: str) -> set[str]:
+    words = re.sub(r"\bliving[ _-]+room\b", "livingroom", text.casefold().replace("_", " "))
+    return {ROOM_ALIASES[word] for word in re.findall(r"[^\W_]+", words) if word in ROOM_ALIASES}
+
+
 def _normalize_search(value: str) -> str:
-    return re.sub(r"[\s_-]+", "", value.casefold())
+    value = re.sub(r"^(?:у|в|на)\s+", "", value.strip().casefold())
+    return re.sub(r"[\s_-]+", "", value)
+
+
+def _matches(needle: str, entity_id: str, name: str) -> bool:
+    if needle in ROOM_ALIASES:
+        return ROOM_ALIASES[needle] in room_names(f"{entity_id} {name}")
+    return needle in _normalize_search(entity_id) or needle in _normalize_search(name)
 
 
 def is_temperature_state(state: dict) -> bool:
@@ -67,11 +93,11 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
     if domain not in READ_DOMAINS:
         return {"error": f"домен {domain} заборонено"}
     if domain == "climate":
+        if context.climate_entity_ids is not None:
+            context.clear_states()
         context.climate_entity_ids = None
     all_states = [
-        state
-        for state in ha_client.get_states(context.settings)
-        if state["entity_id"].startswith(domain + ".")
+        state for state in context.states() if state["entity_id"].startswith(domain + ".")
     ]
     states = all_states
     metadata = {}
@@ -80,8 +106,9 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
         states = [
             state
             for state in all_states
-            if needle in _normalize_search(state["entity_id"])
-            or needle in _normalize_search(str(state["attributes"].get("friendly_name") or ""))
+            if _matches(
+                needle, state["entity_id"], str(state["attributes"].get("friendly_name") or "")
+            )
         ]
         if not states:
             metadata = {"total_available": len(all_states), "search_matched": False}
@@ -118,7 +145,7 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
 def list_temperature_entities(search: str | None = None, *, context: ToolContext) -> dict:
     needle = _normalize_search(search) if search else None
     results = []
-    for state in ha_client.get_states(context.settings):
+    for state in context.states():
         entity_id = state["entity_id"]
         domain = entity_id.split(".", 1)[0]
         attributes = state.get("attributes") or {}
@@ -162,9 +189,7 @@ def list_temperature_entities(search: str | None = None, *, context: ToolContext
 
     if needle:
         matching_results = [
-            item
-            for item in results
-            if needle in _normalize_search(f"{item['entity_id']} {item['name']}")
+            item for item in results if _matches(needle, item["entity_id"], item["name"])
         ]
         if matching_results:
             results = matching_results
@@ -195,7 +220,7 @@ def get_state(entity_id: str, *, context: ToolContext) -> dict:
         return {"error": "некоректний entity_id"}
     if entity_id.split(".", 1)[0] not in READ_DOMAINS:
         return {"error": "ця сутність недоступна агенту"}
-    state = ha_client.get_state(context.settings, entity_id)
+    state = context.read_state(entity_id)
     if state is None:
         return {"error": "сутність не знайдено"}
     domain = entity_id.split(".", 1)[0]

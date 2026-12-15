@@ -111,7 +111,7 @@ def plot_temperature_history(
     domain = entity_id.split(".", 1)[0]
     if domain not in {"sensor", "climate"}:
         return {"error": ("для графіка температури потрібен entity_id домену sensor або climate")}
-    current_state = ha_client.get_state(context.settings, entity_id)
+    current_state = context.read_state(entity_id)
     if current_state is None:
         return {"error": "сутність не знайдено"}
     current_attributes = current_state.get("attributes", {})

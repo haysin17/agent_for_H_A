@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 
 import jsonschema
 
+from .. import ha_client
 from ..config import Settings
 from ..ha_client import HomeAssistantError
 
@@ -22,6 +23,28 @@ class ToolContext:
     climate_entity_ids: frozenset[str] | None = None
     attempted_writes: set[str] = field(default_factory=set)
     pending_thermostat: bool = False
+    user_text: str = field(default="", repr=False)
+    tool_calls: int = 0
+    _states: list[dict] | None = field(default=None, repr=False)
+    _by_id: dict[str, dict] = field(default_factory=dict, repr=False)
+
+    def clear_states(self) -> None:
+        self._states = None
+        self._by_id.clear()
+
+    def states(self) -> list[dict]:
+        if self._states is None:
+            self._states = ha_client.get_states(self.settings)
+            self._by_id = {state["entity_id"]: state for state in self._states}
+        return self._states
+
+    def read_state(self, entity_id: str) -> dict | None:
+        if entity_id not in self._by_id:
+            state = ha_client.get_state(self.settings, entity_id)
+            if state is None:
+                return None
+            self._by_id[entity_id] = state
+        return self._by_id[entity_id]
 
 
 REGISTRY = {}

@@ -40,6 +40,7 @@ class Settings:
     ha_history_timeout: int = 30
     telegram_poll_timeout: int = 25
     max_steps: int = 8
+    max_tool_calls: int = 12
     max_history_turns: int = 20
     max_tool_output_chars: int = 3500
 

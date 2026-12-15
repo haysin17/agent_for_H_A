@@ -25,12 +25,10 @@ def get_weather(
     if not is_valid_entity_id(entity_id) or not entity_id.startswith("weather."):
         return {"error": "потрібен коректний entity_id домену weather"}
 
-    current_state = ha_client.get_state(context.settings, entity_id)
+    current_state = context.read_state(entity_id)
     if current_state is None:
         weather_states = [
-            state
-            for state in ha_client.get_states(context.settings)
-            if state["entity_id"].startswith("weather.")
+            state for state in context.states() if state["entity_id"].startswith("weather.")
         ]
         if len(weather_states) == 1:
             current_state = weather_states[0]
