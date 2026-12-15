@@ -1,5 +1,3 @@
-import math
-
 from .. import ha_client
 from ..config import (
     ALLOWED_SERVICES,
@@ -9,28 +7,11 @@ from ..config import (
     SERVICE_DATA_RULES,
     is_valid_entity_id,
 )
-from . import ToolContext, tool
+from .entities import list_entities
+from .registry import ToolContext, tool
 
 
-@tool(
-    "call_service",
-    "Виконати дію: turn_on, turn_off, toggle або set_temperature. Додаткові параметри (наприклад temperature чи brightness_pct) передавай у data.",
-    {
-        "domain": {"type": "string", "enum": sorted(CONTROL_DOMAINS)},
-        "service": {"type": "string", "enum": sorted(ALLOWED_SERVICES)},
-        "entity_id": {**ENTITY_ID_SCHEMA},
-        "data": {"type": "object"},
-    },
-    ["domain", "service", "entity_id"],
-)
-def call_service(
-    domain,
-    service,
-    entity_id,
-    data=None,
-    *,
-    context: ToolContext,
-):
+def _validate_command(domain: str, service: str, entity_id: str, data: dict) -> dict | None:
     if domain not in CONTROL_DOMAINS or service not in ALLOWED_SERVICES:
         return {"error": "дія заборонена"}
     if service == "set_temperature" and domain != "climate":
@@ -39,8 +20,6 @@ def call_service(
         return {"error": "некоректний entity_id"}
     if not entity_id.startswith(domain + "."):
         return {"error": "entity_id не відповідає домену"}
-    if data is None:
-        data = {}
 
     if service == "set_temperature" and "temperature" not in data:
         return {"error": "temperature є обов'язковим для set_temperature"}
@@ -57,80 +36,180 @@ def call_service(
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(value)
             or not minimum <= value <= maximum
         ):
-            return {
-                "error": f"{key} має бути числом від {minimum} до {maximum}"
-            }
+            return {"error": f"{key} має бути числом від {minimum} до {maximum}"}
 
-    state = ha_client.get_state(context.settings, entity_id)
-    if state is None:
-        if domain == "climate" and service == "set_temperature":
-            climate_states = [
-                item
-                for item in ha_client.get_states(context.settings)
-                if item["entity_id"].startswith("climate.")
-            ]
-            return {
-                "ok": False,
-                "error_code": "entity_not_found",
-                "error": (
-                    f"Сутність {entity_id} не знайдена. Використай точний "
-                    "entity_id одного з доступних термостатів або уточни кімнату."
-                ),
-                "entities": [
-                    {
-                        "entity_id": item["entity_id"],
-                        "name": (item.get("attributes") or {}).get(
-                            "friendly_name"
-                        ),
-                    }
-                    for item in climate_states[:100]
-                ],
-                "total_available": len(climate_states),
-                "truncated": len(climate_states) > 100,
-            }
+    return None
+
+
+def _check_thermostat(entity_id: str, context: ToolContext) -> dict | None:
+    if context.climate_entity_ids is None:
+        return {
+            **list_entities("climate", context=context),
+            "ok": False,
+            "error_code": "climate_entities_required",
+            "error": "Обери термостат із цього списку або уточни кімнату.",
+        }
+    if entity_id not in context.climate_entity_ids:
         return {
             "ok": False,
-            "error": f"Сутність {entity_id} не знайдена.",
+            "error_code": "climate_entities_required",
+            "error": "Цього ID немає в останньому списку. Уточни пошук через list_entities.",
         }
-    entity_name = (
-        state.get("attributes", {}).get("friendly_name") or entity_id
-    )
-    previous_state = state.get("state")
-    if previous_state == "unavailable":
+
+    return None
+
+
+def _missing_entity(service: str, entity_id: str, context: ToolContext) -> dict:
+    if service == "set_temperature":
+        available = list_entities("climate", context=context)
         return {
+            **available,
+            "total_available": available["total_matching"],
             "ok": False,
-            "error": f"{entity_name} зараз недоступний.",
+            "error_code": "entity_not_found",
+            "error": (
+                f"Сутність {entity_id} не знайдена. Використай точний "
+                "entity_id одного з доступних термостатів або уточни кімнату."
+            ),
         }
+    return {
+        "ok": False,
+        "error": f"Сутність {entity_id} не знайдена.",
+    }
 
-    confirmation_callback = context.confirmation_callback
-    if domain in CONFIRM_DOMAINS:
-        if confirmation_callback is None or not confirmation_callback(
-            domain, service, entity_id, data, entity_name
-        ):
-            return {"error": "користувач не підтвердив дію"}
 
-    response = ha_client.call_service(
-        context.settings,
-        domain,
-        service,
-        {**data, "entity_id": entity_id},
-    )
-    new_state = next(
+def _is_on(state: dict) -> bool | None:
+    value = state.get("state")
+    return None if value in (None, "unknown", "unavailable") else value != "off"
+
+
+def _observed(state: dict, data: dict) -> float | bool | None:
+    on = _is_on(state)
+    if on is None:
+        return None
+    attributes = state.get("attributes") or {}
+    if "temperature" in data:
+        return attributes.get("temperature")
+    if data.get("brightness_pct") == 0:
+        return on
+    if "brightness_pct" in data:
+        return attributes.get("brightness") if on else 0
+    return on
+
+
+def _result(before: dict, after: dict, service: str, data: dict) -> dict:
+    old = _observed(before, data)
+    new = _observed(after, data)
+    if service == "set_temperature":
+        target = data["temperature"]
+    elif "brightness_pct" in data:
+        target = (
+            max(1, round(data["brightness_pct"] * 255 / 100)) if data["brightness_pct"] else False
+        )
+    elif service == "toggle":
+        target = None if old is None else not old
+    else:
+        target = service == "turn_on"
+    return {
+        "previous_state": before.get("state"),
+        "new_state": after.get("state"),
+        "confirmed": new == target if new is not None and target is not None else None,
+        "changed": old != new if old is not None and new is not None else None,
+    }
+
+
+def _execute(
+    context: ToolContext, domain: str, service: str, entity_id: str, data: dict, state: dict
+) -> dict:
+    context.attempted_writes.add(entity_id)
+    try:
+        response = ha_client.call_service(
+            context.settings, domain, service, {**data, "entity_id": entity_id}
+        )
+    except ha_client.HomeAssistantAPIError as exc:
+        if exc.error_code in {"home_assistant_auth_failed", "home_assistant_bad_request"}:
+            raise
+        return _unknown_result(entity_id)
+    except (ha_client.HomeAssistantUnavailable, ValueError):
+        return _unknown_result(entity_id)
+
+    after = next(
         (
-            item.get("state")
+            item
             for item in response or []
             if isinstance(item, dict) and item.get("entity_id") == entity_id
         ),
-        None,
+        {},
     )
+    result = _result(state, after, service, data)
+    if result["confirmed"] is not True:
+        try:
+            current = ha_client.get_state(context.settings, entity_id)
+        except (ha_client.HomeAssistantError, ValueError):
+            current = None
+        if current:
+            result = _result(state, current, service, data)
+    return {"ok": True, "entity_id": entity_id, **result}
+
+
+def _unknown_result(entity_id: str) -> dict:
     return {
-        "ok": True,
+        "ok": False,
         "entity_id": entity_id,
-        "name": entity_name,
-        "previous_state": previous_state,
-        "new_state": new_state,
-        "changed": True if new_state is not None else None,
+        "error_code": "execution_unknown",
+        "error": "Результат команди невідомий. Перевір стан пристрою. Не повторюй команду.",
     }
+
+
+@tool(
+    "call_service",
+    "Виконати дію: turn_on, turn_off, toggle або set_temperature. Додаткові параметри (наприклад temperature чи brightness_pct) передавай у data.",
+    {
+        "domain": {"type": "string", "enum": sorted(CONTROL_DOMAINS)},
+        "service": {"type": "string", "enum": sorted(ALLOWED_SERVICES)},
+        "entity_id": {**ENTITY_ID_SCHEMA},
+        "data": {"type": "object"},
+    },
+    ["domain", "service", "entity_id"],
+)
+def call_service(
+    domain: str, service: str, entity_id: str, data: dict | None = None, *, context: ToolContext
+) -> dict:
+    data = data or {}
+    error = _validate_command(domain, service, entity_id, data)
+    if error:
+        return error
+    if entity_id in context.attempted_writes:
+        return {
+            "ok": False,
+            "error_code": "duplicate_write",
+            "error": "Команду для цього пристрою вже надсилали. Перевір стан через get_state.",
+        }
+    if service == "set_temperature":
+        error = _check_thermostat(entity_id, context)
+        if error:
+            return error
+
+    state = ha_client.get_state(context.settings, entity_id)
+    if state is None:
+        return _missing_entity(service, entity_id, context)
+    name = (state.get("attributes") or {}).get("friendly_name") or entity_id
+    if state.get("state") == "unavailable":
+        return {
+            "ok": False,
+            "error_code": "entity_unavailable",
+            "error": f"{name} зараз недоступний.",
+        }
+
+    confirm = context.confirmation_callback
+    if domain in CONFIRM_DOMAINS and (
+        confirm is None or not confirm(domain, service, entity_id, data, name)
+    ):
+        return {
+            "ok": False,
+            "error_code": "confirmation_denied",
+            "error": "користувач не підтвердив дію",
+        }
+    return {"name": name, **_execute(context, domain, service, entity_id, data, state)}

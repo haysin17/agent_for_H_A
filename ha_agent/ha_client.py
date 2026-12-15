@@ -1,3 +1,4 @@
+from datetime import datetime
 from urllib.parse import quote
 
 import requests
@@ -27,10 +28,8 @@ def _headers(settings: Settings):
 def _request(request_function, *args, **kwargs):
     try:
         return request_function(*args, **kwargs)
-    except (requests.ConnectionError, requests.Timeout) as exc:
-        raise HomeAssistantUnavailable(
-            "Немає зв'язку з Home Assistant."
-        ) from exc
+    except requests.RequestException as exc:
+        raise HomeAssistantUnavailable("Немає зв'язку з Home Assistant.") from exc
 
 
 def _raise_for_status(response):
@@ -39,9 +38,7 @@ def _raise_for_status(response):
 
     status_code = response.status_code
     if status_code in {502, 503, 504}:
-        raise HomeAssistantUnavailable(
-            "Home Assistant тимчасово недоступний."
-        )
+        raise HomeAssistantUnavailable("Home Assistant тимчасово недоступний.")
 
     errors = {
         401: (
@@ -64,7 +61,7 @@ def _raise_for_status(response):
     raise HomeAssistantAPIError(error_code, message)
 
 
-def get_states(settings: Settings):
+def get_states(settings: Settings) -> list[dict]:
     response = _request(
         requests.get,
         f"{settings.ha_url}/api/states",
@@ -75,7 +72,7 @@ def get_states(settings: Settings):
     return response.json()
 
 
-def check_api_connection(settings: Settings):
+def check_api_connection(settings: Settings) -> None:
     response = _request(
         requests.get,
         f"{settings.ha_url}/api/",
@@ -85,7 +82,7 @@ def check_api_connection(settings: Settings):
     _raise_for_status(response)
 
 
-def get_state(settings: Settings, entity_id):
+def get_state(settings: Settings, entity_id: str) -> dict | None:
     response = _request(
         requests.get,
         f"{settings.ha_url}/api/states/{quote(entity_id, safe='')}",
@@ -98,7 +95,9 @@ def get_state(settings: Settings, entity_id):
     return response.json()
 
 
-def get_history(settings: Settings, entity_id, start, end):
+def get_history(
+    settings: Settings, entity_id: str, start: datetime, end: datetime
+) -> list[list[dict]]:
     response = _request(
         requests.get,
         f"{settings.ha_url}/api/history/period/{quote(start.isoformat(), safe='')}",
@@ -116,11 +115,11 @@ def get_history(settings: Settings, entity_id, start, end):
 
 def call_service(
     settings: Settings,
-    domain,
-    service,
-    data,
-    return_response=False,
-):
+    domain: str,
+    service: str,
+    data: dict,
+    return_response: bool = False,
+) -> list[dict] | dict | None:
     params = {"return_response": ""} if return_response else None
     response = _request(
         requests.post,
@@ -128,11 +127,7 @@ def call_service(
         headers=_headers(settings),
         json=data,
         params=params,
-        timeout=(
-            settings.ha_history_timeout
-            if return_response
-            else settings.ha_timeout
-        ),
+        timeout=(settings.ha_history_timeout if return_response else settings.ha_timeout),
     )
     _raise_for_status(response)
     if not response.content:

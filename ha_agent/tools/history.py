@@ -1,10 +1,11 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from html import escape
+from math import isfinite
 
 from .. import ha_client
 from ..config import ENTITY_ID_SCHEMA, is_valid_entity_id
-from . import Attachment, ToolContext, tool
 from .entities import is_temperature_state
+from .registry import Attachment, ToolContext, tool
 
 
 def _temperature_chart_svg(points, entity_id, name, unit, start, end):
@@ -30,15 +31,14 @@ def _temperature_chart_svg(points, entity_id, name, unit, start, end):
         value = high - (high - low) * index / 4
         y = top + plot_height * index / 4
         grid.append(
-            f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" '
+            f'<line x1="{left}" y1="{y:.1f}" x2="{width - right}" y2="{y:.1f}" '
             'stroke="#d1d5db" stroke-width="1"/>'
-            f'<text x="{left-10}" y="{y+4:.1f}" text-anchor="end" '
+            f'<text x="{left - 10}" y="{y + 4:.1f}" text-anchor="end" '
             f'font-size="12" fill="#374151">{value:.1f}</text>'
         )
 
     polyline = " ".join(
-        f"{x_position(point_time):.1f},{y_position(value):.1f}"
-        for point_time, value in points
+        f"{x_position(point_time):.1f},{y_position(value):.1f}" for point_time, value in points
     )
     start_label = start.astimezone().strftime("%Y-%m-%d %H:%M")
     end_label = end.astimezone().strftime("%Y-%m-%d %H:%M")
@@ -48,18 +48,47 @@ def _temperature_chart_svg(points, entity_id, name, unit, start, end):
         '<rect width="100%" height="100%" fill="white"/>'
         f'<text x="{left}" y="28" font-size="18" font-weight="bold" '
         f'fill="#111827">{escape(str(name))} ({escape(entity_id)})</text>'
-        f'{"".join(grid)}'
+        f"{''.join(grid)}"
         f'<polyline points="{polyline}" fill="none" stroke="#2563eb" '
         'stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>'
-        f'<text x="{left}" y="{height-24}" font-size="12" fill="#374151">'
-        f'{escape(start_label)}</text>'
-        f'<text x="{width-right}" y="{height-24}" text-anchor="end" '
+        f'<text x="{left}" y="{height - 24}" font-size="12" fill="#374151">'
+        f"{escape(start_label)}</text>"
+        f'<text x="{width - right}" y="{height - 24}" text-anchor="end" '
         f'font-size="12" fill="#374151">{escape(end_label)}</text>'
-        f'<text x="20" y="{top+plot_height/2}" text-anchor="middle" '
-        f'font-size="13" fill="#374151" transform="rotate(-90 20 {top+plot_height/2})">'
-        f'Температура ({escape(str(unit))})</text>'
+        f'<text x="20" y="{top + plot_height / 2}" text-anchor="middle" '
+        f'font-size="13" fill="#374151" transform="rotate(-90 20 {top + plot_height / 2})">'
+        f"Температура ({escape(str(unit))})</text>"
         "</svg>"
     )
+
+
+def _history_points(
+    records: list[dict], domain: str, start: datetime, end: datetime
+) -> list[tuple[datetime, float]]:
+    points = []
+    for record in records:
+        attributes = record.get("attributes", {})
+        raw_value = (
+            attributes.get("current_temperature") if domain == "climate" else record.get("state")
+        )
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if not isfinite(value):
+            continue
+        timestamp = record.get("last_updated") or record.get("last_changed")
+        if not isinstance(timestamp, str):
+            continue
+        try:
+            point_time = datetime.fromisoformat(timestamp)
+        except ValueError:
+            continue
+        if point_time.tzinfo is None:
+            point_time = point_time.replace(tzinfo=UTC)
+        points.append((min(max(point_time, start), end), value))
+
+    return sorted(points, key=lambda point: point[0])
 
 
 @tool(
@@ -72,20 +101,16 @@ def _temperature_chart_svg(points, entity_id, name, unit, start, end):
     ["entity_id"],
 )
 def plot_temperature_history(
-    entity_id,
-    hours=24,
+    entity_id: str,
+    hours: int = 24,
     *,
     context: ToolContext,
-):
+) -> dict:
     if not is_valid_entity_id(entity_id):
         return {"error": "некоректний entity_id"}
     domain = entity_id.split(".", 1)[0]
     if domain not in {"sensor", "climate"}:
-        return {
-            "error": (
-                "для графіка температури потрібен entity_id домену sensor або climate"
-            )
-        }
+        return {"error": ("для графіка температури потрібен entity_id домену sensor або climate")}
     current_state = ha_client.get_state(context.settings, entity_id)
     if current_state is None:
         return {"error": "сутність не знайдено"}
@@ -102,51 +127,23 @@ def plot_temperature_history(
     if not unit:
         unit = "одиницю не вказано"
 
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start = end - timedelta(hours=hours)
     history = ha_client.get_history(context.settings, entity_id, start, end)
     if not isinstance(history, list) or not history or not isinstance(history[0], list):
         return {"error": "Home Assistant не повернув історію для цієї сутності"}
 
-    points = []
-    for record in history[0]:
-        attributes = record.get("attributes", {})
-        raw_value = (
-            attributes.get("current_temperature")
-            if domain == "climate"
-            else record.get("state")
-        )
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError):
-            continue
-        timestamp = record.get("last_updated") or record.get("last_changed")
-        if not timestamp:
-            continue
-        try:
-            point_time = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if point_time.tzinfo is None:
-            point_time = point_time.replace(tzinfo=timezone.utc)
-        points.append((min(max(point_time, start), end), value))
-
+    points = _history_points(history[0], domain, start, end)
     if not points:
         return {"error": "в історії немає числових значень температури за цей період"}
 
-    points.sort(key=lambda point: point[0])
     point_count = len(points)
     minimum = min(value for _, value in points)
     maximum = max(value for _, value in points)
     points.append((end, points[-1][1]))
     name = current_attributes.get("friendly_name", entity_id)
-    chart_svg = _temperature_chart_svg(
-        points, entity_id, name, unit, start, end
-    )
-    caption = (
-        f"Графік температури: {point_count} точок, "
-        f"{minimum:.1f}–{maximum:.1f} {unit}."
-    )
+    chart_svg = _temperature_chart_svg(points, entity_id, name, unit, start, end)
+    caption = f"Графік температури: {point_count} точок, {minimum:.1f}–{maximum:.1f} {unit}."
     return {
         "ok": True,
         "points": point_count,

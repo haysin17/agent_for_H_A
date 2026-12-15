@@ -1,0 +1,215 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from ha_agent import ha_client
+from ha_agent.agent import run_agent
+from ha_agent.config import Settings
+from ha_agent.tools import ToolContext, invoke_tool
+
+THERMOSTAT = {"entity_id": "climate.room", "state": "heat", "attributes": {"temperature": 21}}
+SET = {
+    "domain": "climate",
+    "service": "set_temperature",
+    "entity_id": "climate.room",
+    "data": {"temperature": 18},
+}
+TOGGLE = {"domain": "light", "service": "toggle", "entity_id": "light.room"}
+LOOKUP = ("list_entities", {"domain": "climate"})
+
+
+def chat(*calls):
+    tools = [
+        SimpleNamespace(function=SimpleNamespace(name=name, arguments=args)) for name, args in calls
+    ]
+    return SimpleNamespace(message=SimpleNamespace(tool_calls=tools, content="done"))
+
+
+@pytest.mark.parametrize("target,expected", [(18, True), (21, False), (None, None)])
+def test_confirm_temperature_by_target_not_mode(target, expected):
+    context = ToolContext(Settings(), lambda *_: True)
+    after = {**THERMOSTAT, "attributes": {"temperature": target}}
+    with (
+        patch.object(ha_client, "get_states", return_value=[THERMOSTAT]),
+        patch.object(ha_client, "get_state", side_effect=[THERMOSTAT, after]),
+        patch.object(ha_client, "call_service", return_value=[after]),
+    ):
+        invoke_tool(*LOOKUP, context)
+        result = invoke_tool("call_service", SET, context)
+    assert result["ok"]
+    assert result["confirmed"] is expected
+    assert result["changed"] is expected
+
+
+@pytest.mark.parametrize(
+    "pct,state,brightness,expected",
+    [(50, "on", 128, True), (50, "on", 20, False), (50, "on", None, None), (0, "off", None, True)],
+)
+def test_confirm_brightness(pct, state, brightness, expected):
+    before = {"state": "on", "attributes": {"brightness": 20}}
+    after = {"entity_id": "light.room", "state": state, "attributes": {"brightness": brightness}}
+    args = {**TOGGLE, "service": "turn_on", "data": {"brightness_pct": pct}}
+    with (
+        patch.object(ha_client, "get_state", side_effect=[before, after]),
+        patch.object(ha_client, "call_service", return_value=[after]),
+    ):
+        result = invoke_tool("call_service", args, ToolContext(Settings()))
+    assert result["confirmed"] is expected
+
+
+@pytest.mark.parametrize(
+    "error", [ha_client.requests.Timeout(), ha_client.requests.ConnectionError()]
+)
+def test_uncertain_toggle_cannot_be_replayed(error):
+    context = ToolContext(Settings())
+    with (
+        patch.object(ha_client, "get_state", return_value={"state": "off", "attributes": {}}),
+        patch.object(ha_client.requests, "post", side_effect=error) as post,
+    ):
+        first = invoke_tool("call_service", TOGGLE, context)
+        second = invoke_tool("call_service", TOGGLE, context)
+    assert first["error_code"] == "execution_unknown"
+    assert second["ok"] is False
+    post.assert_called_once()
+
+
+def test_duplicate_toggle_in_batch():
+    client = Mock()
+    client.chat.side_effect = [chat(("call_service", TOGGLE), ("call_service", TOGGLE)), chat()]
+    with (
+        patch.object(ha_client, "get_state", return_value={"state": "off", "attributes": {}}),
+        patch.object(
+            ha_client, "call_service", return_value=[{"entity_id": "light.room", "state": "on"}]
+        ) as post,
+    ):
+        run_agent("toggle", [], client, Settings())
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+def test_lookup_must_be_visible_before_write(same_batch):
+    client = Mock()
+    states = [{**THERMOSTAT, "entity_id": f"climate.room_{i}"} for i in range(90)] + [THERMOSTAT]
+    change = ("call_service", SET)
+    client.chat.side_effect = (
+        [chat(LOOKUP, change)] if same_batch else [chat(LOOKUP), chat(change)]
+    ) + [chat()]
+    confirm = Mock(return_value=True)
+    with (
+        patch.object(ha_client, "get_states", return_value=[THERMOSTAT] if same_batch else states),
+        patch.object(ha_client, "get_state", return_value=THERMOSTAT),
+        patch.object(ha_client, "call_service", return_value=[]) as post,
+    ):
+        answer = run_agent("set", [], client, Settings(), confirmation_callback=confirm)
+    assert "не змінено" in answer
+    confirm.assert_not_called()
+    post.assert_not_called()
+
+
+def test_unconfirmed_write_cannot_be_reported_as_success():
+    client = Mock()
+    client.chat.side_effect = [chat(LOOKUP), chat(("call_service", SET)), chat()]
+    with (
+        patch.object(ha_client, "get_states", return_value=[THERMOSTAT]),
+        patch.object(ha_client, "get_state", return_value=THERMOSTAT),
+        patch.object(ha_client, "call_service", return_value=[THERMOSTAT]),
+    ):
+        answer = run_agent("set", [], client, Settings(), confirmation_callback=lambda *_: True)
+    assert "не підтверджено" in answer
+
+
+def test_no_exception_details_reach_model(caplog):
+    client = Mock()
+    client.chat.side_effect = [chat(("get_state", {"entity_id": "sensor.room"})), chat()]
+    with patch.object(ha_client, "get_state", side_effect=RuntimeError("secret-value")):
+        run_agent("state", [], client, Settings())
+    result = client.chat.call_args.kwargs["messages"][3]["content"]
+    assert json.loads(result)["error_code"] == "tool_failed"
+    assert "secret-value" not in result + caplog.text
+
+
+@pytest.mark.parametrize(
+    "domain", ["sensor", "binary_sensor", "climate", "camera", "weather", "light", "switch"]
+)
+def test_only_safe_attributes_reach_model(domain):
+    state = {"state": "on", "attributes": {"friendly_name": "room", "private_token": "secret"}}
+    with patch.object(ha_client, "get_state", return_value=state):
+        result = invoke_tool("get_state", {"entity_id": domain + ".room"}, ToolContext(Settings()))
+    assert result["attributes"] == {"friendly_name": "room"}
+
+
+def test_failed_latest_lookup_invalidates_previous_list():
+    context = ToolContext(Settings(), lambda *_: True)
+    with (
+        patch.object(
+            ha_client,
+            "get_states",
+            side_effect=[[THERMOSTAT], ha_client.HomeAssistantUnavailable("test")],
+        ),
+        patch.object(ha_client, "get_state") as get,
+    ):
+        invoke_tool(*LOOKUP, context)
+        result = invoke_tool(*LOOKUP, context)
+        assert result["error_code"] == "home_assistant_unavailable"
+        assert context.climate_entity_ids is None
+        get.assert_not_called()
+
+
+@pytest.mark.parametrize("before,expected_change", [("on", False), ("off", True)])
+def test_read_back_after_empty_reply(before, expected_change):
+    with (
+        patch.object(ha_client, "get_state", side_effect=[{"state": before}, {"state": "on"}]),
+        patch.object(ha_client, "call_service", return_value=[]) as post,
+    ):
+        result = invoke_tool(
+            "call_service", {**TOGGLE, "service": "turn_on"}, ToolContext(Settings())
+        )
+    post.assert_called_once()
+    assert result["confirmed"] is True
+    assert result["changed"] is expected_change
+
+
+def test_timeout_stops_agent_before_next_write():
+    client = Mock()
+    client.chat.side_effect = [chat(("call_service", TOGGLE), ("call_service", TOGGLE)), chat()]
+    with (
+        patch.object(ha_client, "get_state", return_value={"state": "on"}),
+        patch.object(ha_client.requests, "post", side_effect=ha_client.requests.Timeout()) as post,
+    ):
+        answer = run_agent("toggle", [], client, Settings())
+    assert "невідомий" in answer
+    post.assert_called_once()
+    client.chat.assert_called_once()
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_rejection_cannot_be_overridden_by_model(unavailable):
+    client = Mock()
+    client.chat.side_effect = [chat(("call_service", TOGGLE)), chat()]
+    state = {"state": "unavailable" if unavailable else "on"}
+    error = ha_client.HomeAssistantAPIError("home_assistant_auth_failed", "HA відхилив токен.")
+    with (
+        patch.object(ha_client, "get_state", return_value=state),
+        patch.object(ha_client, "call_service", side_effect=error) as post,
+    ):
+        answer = run_agent("toggle", [], client, Settings())
+    assert ("недоступний" if unavailable else "відхилив") in answer
+    client.chat.assert_called_once()
+    assert post.call_count == int(not unavailable)
+
+
+def test_skipped_commands_are_reported():
+    client = Mock()
+    client.chat.side_effect = [
+        chat(("call_service", TOGGLE), ("call_service", {**TOGGLE, "entity_id": "light.second"}))
+    ]
+    with (
+        patch.object(ha_client, "get_state", return_value={"state": "on"}),
+        patch.object(ha_client, "call_service", return_value=[]) as post,
+    ):
+        answer = run_agent("toggle two", [], client, Settings())
+    assert "light.room" in answer
+    assert "пропущено" in answer
+    post.assert_called_once()

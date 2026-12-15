@@ -2,12 +2,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
-
-READ_DOMAINS = frozenset({
-    "light", "switch", "sensor", "binary_sensor", "climate", "camera", "weather"
-})
+READ_DOMAINS = frozenset(
+    {"light", "switch", "sensor", "binary_sensor", "climate", "camera", "weather"}
+)
 CONTROL_DOMAINS = frozenset({"light", "switch", "climate"})
 CONFIRM_DOMAINS = frozenset({"climate", "switch"})
 ALLOWED_SERVICES = frozenset({"turn_on", "turn_off", "toggle", "set_temperature"})
@@ -23,18 +21,15 @@ ENTITY_ID_SCHEMA = {
 DEFAULT_OLLAMA_CA_CERT = r"D:\porada-access-ca.crt"
 
 
-def is_valid_entity_id(entity_id):
-    return (
-        isinstance(entity_id, str)
-        and ENTITY_ID_PATTERN.fullmatch(entity_id) is not None
-    )
+def is_valid_entity_id(entity_id: str) -> bool:
+    return isinstance(entity_id, str) and ENTITY_ID_PATTERN.fullmatch(entity_id) is not None
 
 
 @dataclass(frozen=True)
 class Settings:
     ollama_host: str = ""
     ollama_key: str = field(default="", repr=False)
-    ollama_ca_cert: Optional[str] = None
+    ollama_ca_cert: str | None = None
     model: str = "qwen3:14b"
     ha_url: str = "http://homeassistant:8123"
     ha_token: str = field(default="", repr=False)
@@ -49,24 +44,23 @@ class Settings:
     max_tool_output_chars: int = 3500
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls) -> "Settings":
+        cert = os.getenv("OLLAMA_CA_CERT")
+        if cert is None and os.name == "nt" and Path(DEFAULT_OLLAMA_CA_CERT).is_file():
+            cert = DEFAULT_OLLAMA_CA_CERT
         return cls(
             ollama_host=os.getenv("OLLAMA_HOST", "").strip(),
             ollama_key=os.getenv("OLLAMA_KEY", "").strip(),
-            ollama_ca_cert=os.getenv(
-                "OLLAMA_CA_CERT", DEFAULT_OLLAMA_CA_CERT
-            ).strip() or None,
+            ollama_ca_cert=(cert or "").strip() or None,
             model=os.getenv("OLLAMA_MODEL", "qwen3:14b").strip(),
             ha_url=os.getenv("HA_URL", "http://homeassistant:8123").rstrip("/"),
             ha_token=os.getenv("HA_TOKEN", "").strip(),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
-            telegram_allowed_user_ids=os.getenv(
-                "TELEGRAM_ALLOWED_USER_IDS", ""
-            ).strip(),
+            telegram_allowed_user_ids=os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip(),
         )
 
     @property
-    def telegram_user_ids(self):
+    def telegram_user_ids(self) -> frozenset[int]:
         if not self.telegram_allowed_user_ids:
             return frozenset()
         try:
@@ -80,7 +74,7 @@ class Settings:
                 "TELEGRAM_ALLOWED_USER_IDS має містити числові Telegram user ID через кому."
             ) from exc
 
-    def validate(self):
+    def validate(self) -> None:
         missing = [
             name
             for name, value in (
@@ -91,9 +85,7 @@ class Settings:
             if not value
         ]
         if missing:
-            raise RuntimeError(
-                "Задай обов'язкові змінні середовища: " + ", ".join(missing)
-            )
+            raise RuntimeError("Задай обов'язкові змінні середовища: " + ", ".join(missing))
         if not self.ha_url:
             raise RuntimeError("HA_URL не може бути порожнім.")
         if self.ollama_ca_cert and not Path(self.ollama_ca_cert).is_file():
