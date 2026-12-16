@@ -13,18 +13,23 @@ from .registry import Attachment, ToolContext, tool
 _render_lock = Lock()
 
 
+def record_time(record: dict) -> datetime | None:
+    timestamp = record.get("last_updated") or record.get("last_changed")
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    return moment.astimezone(UTC) if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
 def _points(records, field, start, end):
     points = []
     for record in records:
-        timestamp = record.get("last_updated") or record.get("last_changed")
-        if not isinstance(timestamp, str):
+        moment = record_time(record)
+        if moment is None:
             continue
-        try:
-            moment = datetime.fromisoformat(timestamp)
-        except ValueError:
-            continue
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=UTC)
         raw = record.get("state")
         if field and raw not in ("unknown", "unavailable"):
             raw = (record.get("attributes") or {}).get(field)

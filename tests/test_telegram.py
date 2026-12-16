@@ -621,3 +621,50 @@ def test_cancel_suppresses_late_voice_error(runtime):
 )
 def test_invalid_thermostat_values_disable_choices(attrs):
     assert menu._targets({"temperature": 21, **attrs}) == []
+
+
+def test_telegram_bathroom_report_without_model(runtime):
+    key = "sensor.bathroom_humidity"
+    state = {
+        "entity_id": key,
+        "state": "65",
+        "attributes": {
+            "friendly_name": "Ванна",
+            "device_class": "humidity",
+            "unit_of_measurement": "%",
+        },
+    }
+
+    def readings(_, sensor, start, end):
+        assert sensor == key
+        assert (end - start).days == 14
+        return [[{"state": "65", "last_updated": start.isoformat()}]]
+
+    with (
+        patch.object(ha_client, "get_states", return_value=[state]),
+        patch.object(ha_client, "get_history", side_effect=readings) as read,
+        patch.object(ha_client, "call_service") as post,
+    ):
+        runtime.dispatch(message(1, "/sensors"))
+        drain(runtime)
+        choose(runtime, 2, ("sensors", (key,), 0))
+        drain(runtime)
+        choose(runtime, 3, ("report", "week", (key,)))
+        drain(runtime)
+        text = runtime.bot.send_message.call_args.args[1]
+        assert "Вологість" in text and "Ванна" in text and "65 %" in text
+        read.assert_called_once()
+        post.assert_not_called()
+        runtime.client.chat.assert_not_called()
+
+
+def test_telegram_report_without_sensors(runtime):
+    with (
+        patch.object(ha_client, "get_states", return_value=[]),
+        patch.object(ha_client, "get_history") as read,
+    ):
+        runtime.dispatch(message(1, "/report"))
+        drain(runtime)
+        assert "ще немає" in runtime.bot.send_message.call_args.args[1]
+        read.assert_not_called()
+        runtime.client.chat.assert_not_called()

@@ -18,6 +18,8 @@ def test_schemas_and_implementations_are_registered_together():
         == set(REGISTRY)
         == {
             "get_state",
+            "home_report",
+            "list_analytics_sensors",
             "list_entities",
             "list_temperature_entities",
             "get_weather",

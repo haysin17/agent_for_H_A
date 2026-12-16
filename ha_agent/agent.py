@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import ssl
 from collections.abc import Callable
 from threading import BoundedSemaphore
@@ -10,6 +11,7 @@ import ollama
 from .config import Settings
 from .prompts import SYSTEM
 from .tools import Attachment, ToolContext, invoke_tool, ollama_tools
+from .tools.registry import REPORT_TOOLS
 
 logger = logging.getLogger(__name__)
 OLLAMA_TOOLS = ollama_tools()
@@ -105,6 +107,7 @@ def _stop_reason(result: dict) -> str | None:
 def _run_tools(calls, messages: list, context: ToolContext, attachment_callback) -> str | None:
     pending_ids = None
     calls = list(calls)
+    context.read_only |= any(call.function.name in REPORT_TOOLS for call in calls)
     if context.tool_calls + len(calls) > context.settings.max_tool_calls:
         return "Вичерпано ліміт викликів інструментів. Поточний пакет пропущено. Попередні дії могли виконатися."
     for index, call in enumerate(calls):
@@ -163,6 +166,9 @@ def run_agent(
     turn_messages = [*history, user_message]
     context = context or ToolContext(settings, confirmation_callback)
     context.user_text = user_text
+    context.read_only |= bool(
+        re.search(r"\b(?:звіт|аналітик|статистик|проаналіз|порівн)", user_text.casefold())
+    )
 
     steps = 0
     for _ in range(settings.max_steps):

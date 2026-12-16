@@ -28,6 +28,7 @@ class ToolContext:
     tool_calls: int = 0
     cancel: Event = field(default_factory=Event, repr=False)
     confirm_all: bool = False
+    read_only: bool = False
     result_callback: Callable[[dict], None] | None = None
     _states: list[dict] | None = field(default=None, repr=False)
     _by_id: dict[str, dict] = field(default_factory=dict, repr=False)
@@ -52,6 +53,7 @@ class ToolContext:
 
 
 REGISTRY = {}
+REPORT_TOOLS = {"list_analytics_sensors", "home_report"}
 
 
 def tool(
@@ -92,6 +94,14 @@ def ollama_tools() -> list[dict]:
 def invoke_tool(name: str, arguments: dict, context: ToolContext) -> dict:
     if context.cancel.is_set():
         return {"ok": False, "error_code": "cancelled", "error": "Запит скасовано."}
+    if name in REPORT_TOOLS:
+        context.read_only = True
+    if name == "call_service" and context.read_only:
+        return {
+            "ok": False,
+            "error_code": "report_read_only",
+            "error": "У звіті керування заборонено. Надішли окрему команду.",
+        }
     result = {"error": "Результат дії невідомий. Перевір стан пристрою."}
     try:
         result = _invoke(name, arguments, context)

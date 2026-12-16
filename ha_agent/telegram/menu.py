@@ -1,3 +1,4 @@
+from datetime import datetime
 from math import isfinite
 from time import monotonic
 
@@ -6,6 +7,7 @@ from ollama import RequestError, ResponseError
 
 from .. import ha_client
 from ..tools import invoke_tool
+from ..tools.analytics import MAX_SENSORS
 from ..tools.history import chart
 from .dialog import result_text
 
@@ -20,6 +22,7 @@ MENU = [
     [("💡 Освітлення", ("lights",)), ("🔥 Опалення", ("climate",))],
     [("📈 Графіки", ("charts",)), ("📷 Камери", ("cameras",))],
     [("🔔 Доступність HA", ("alerts",)), ("⚙️ Система", ("status",))],
+    [("📊 Звіт", ("report",)), ("Датчики", ("sensors",))],
     [("Довідка", ("help",))],
 ]
 HELP = """🏠 Команди
@@ -31,6 +34,8 @@ HELP = """🏠 Команди
 /climate — опалення
 /cameras — стани камер
 /charts — графіки за 6–168 год
+/report — звіт за 24 години, вчора або 7 днів
+/sensors — вибір датчиків для порівняння
 /alerts — доступність Home Assistant
 /reset — очистити діалог
 /cancel — скасувати запит і чергу
@@ -214,6 +219,114 @@ def _plot(dialog, ctx, selected, hours):
     dialog.send("Інший період або пристрій?", [[("📈 Графіки", ("charts", selected)), HOME]])
 
 
+METRICS = {
+    "temperature": "Температура",
+    "humidity": "Вологість",
+    "events": "Кількість спрацювань",
+    "energy": "Споживання",
+    "net_energy": "Баланс",
+}
+
+
+def _period_buttons(selected):
+    return [
+        (name, ("report", period, selected))
+        for name, period in (("24 год", "day"), ("Вчора", "yesterday"), ("7 днів", "week"))
+    ]
+
+
+def _sensors(dialog, ctx, selected=(), page=0):
+    result = invoke_tool("list_analytics_sensors", {}, ctx)
+    if "error" in result:
+        raise MenuError(result["error"])
+    rows = []
+    for item in result["entities"]:
+        key = item["entity_id"]
+        chosen = key in selected
+        if not chosen and len(selected) >= MAX_SENSORS:
+            continue
+        updated = tuple(k for k in selected if k != key) if chosen else (*selected, key)
+        label = ("✓ " if chosen else "") + METRICS[item["metric"]] + " · " + _name(item)
+        rows.append([(label, ("sensors", updated, 0))])
+    title = f"📊 Датчики · {result['total']}\nВибери до {MAX_SENSORS} датчиків та період звіту."
+    if result["truncated"]:
+        title += " Показано перші 100."
+    if selected:
+        rows.insert(0, _period_buttons(selected))
+    _page(dialog, title, rows, ("sensors", selected), page)
+
+
+def _report_line(item):
+    title = f"{item['name']} · {METRICS[item['metric']]}"
+    if not item["available"]:
+        title += " · зараз недоступно"
+    if "error" in item:
+        return title + "\n" + item["error"]
+    if item["value"] is None:
+        if item.get("resets"):
+            return title + "\nСкидання або спад лічильника. Недостатньо даних для розрахунку."
+        if item.get("invalid_or_unavailable"):
+            return title + "\nНемає коректних показів за період."
+        return title + "\nНедостатньо даних за період."
+    return title + "\n" + " · ".join(_report_values(item))
+
+
+def _report_values(item):
+    unit = item["unit"]
+    details = [str(item["value"]) if item["metric"] == "events" else f"{item['value']:g} {unit}"]
+    if "min" in item:
+        details[0] = "Сер. " + details[0]
+        details.append(f"мін. {item['min']:g}, макс. {item['max']:g}")
+    if item["delta"] == 0:
+        details.append("без змін")
+    elif item["delta"] is not None:
+        delta_unit = {"humidity": "в. п.", "events": ""}.get(item["metric"], unit)
+        details.append(f"зміна {item['delta']:+g} {delta_unit}".rstrip())
+    if "heating_minutes" in item:
+        details.append(f"нагрів {item['heating_minutes']:g} хв")
+    if "target_gap" in item:
+        details.append(f"ціль мінус фактична {item['target_gap']:+g} {unit}")
+    if item.get("invalid_or_unavailable"):
+        details.append("є недоступні або некоректні покази")
+    if item["coverage_pct"] < 100:
+        details.append(f"часткові дані · покриття {item['coverage_pct']}%")
+    if item.get("resets"):
+        details.append("є скидання або спад лічильника, приріст частковий")
+    return details
+
+
+def _report(dialog, ctx, period="day", selected=()):
+    args = {"period": period}
+    if selected:
+        args["entity_ids"] = list(selected)
+    result = invoke_tool("home_report", args, ctx)
+    if "error" in result:
+        raise MenuError(result["error"])
+    if not result["entities"]:
+        return dialog.send(
+            "Датчиків для звіту ще немає. Додай в HA термостат, датчик температури, вологості, відкриття, руху або лічильник енергії.",
+            [[HOME]],
+        )
+    start, end = (datetime.fromisoformat(result[k]) for k in ("start", "end"))
+    lines = [f"📊 {start:%d.%m %H:%M} — {end:%d.%m %H:%M} · {ctx.settings.home_timezone}"]
+    lines.extend(_report_line(item) for item in result["entities"])
+    spread = result.get("temperature_spread")
+    if spread:
+        lines.append(
+            f"Різниця середніх температур · {spread['difference']:g} {spread['unit']} ({spread['high']} − {spread['low']})"
+        )
+    if result.get("heating_advice"):
+        lines.append(result["heating_advice"])
+    lines.append(
+        "Зміна відносно попереднього періоду показана лише за повних даних та однакової тривалості."
+    )
+    if result["truncated"]:
+        lines.append(f"Перші {MAX_SENSORS} датчиків. Вибери потрібні через /sensors.")
+    dialog.send(
+        "\n\n".join(lines), [_period_buttons(selected), [("Вибрати датчики", ("sensors",)), HOME]]
+    )
+
+
 def _alerts(runtime, dialog, mode=None):
     monitor = runtime.monitor
     if mode:
@@ -241,6 +354,8 @@ def show(runtime, dialog, ctx, action: tuple):
         "device": _device,
         "write": _write,
         "temperature": _temperature,
+        "sensors": _sensors,
+        "report": _report,
         "charts": _charts,
         "plot": _plot,
     }

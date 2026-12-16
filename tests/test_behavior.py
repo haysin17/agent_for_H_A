@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -208,3 +209,76 @@ def test_cancel_during_model_discards_tool_calls(make_context):
         answer = run_agent("Увімкни light.kitchen", [], client, context.settings, context=context)
     assert "скасовано" in answer
     invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "user,calls",
+    [
+        ("Зроби звіт про light.kitchen", [reply(write("light.kitchen"))]),
+        ("Дані light.kitchen", [reply(write("light.kitchen"), ("home_report", {}))]),
+        (
+            "Дані light.kitchen",
+            [reply(("list_analytics_sensors", {})), reply(write("light.kitchen"))],
+        ),
+    ],
+)
+def test_report_blocks_writes_even_when_model_proposes_them(user, calls):
+    client = Mock()
+    client.chat.side_effect = calls
+    with (
+        patch.object(ha_client, "get_states", return_value=list(home().values())),
+        patch.object(ha_client, "call_service") as post,
+        patch.object(ha_client, "get_state") as read,
+    ):
+        answer = run_agent(user, [], client, Settings())
+    post.assert_not_called()
+    read.assert_not_called()
+    assert "керування заборонено" in answer
+
+
+def test_heating_report_provides_only_summary_and_forecast_to_model():
+    client = Mock()
+    room = home()["climate.bathroom"]
+    room["attributes"]["hvac_action"] = "heating"
+    weather = {
+        "entity_id": "weather.home",
+        "state": "cloudy",
+        "attributes": {"temperature": 1, "temperature_unit": "°C"},
+    }
+    client.chat.side_effect = [
+        reply(
+            ("home_report", {"entity_ids": ["climate.bathroom"]}),
+            ("get_weather", {"entity_id": "weather.home"}),
+        ),
+        reply(answer="Перевір розклад опалення."),
+    ]
+
+    def history(_, key, start, end):
+        return [[dict(room, last_updated=start.isoformat(), private="hidden")]]
+
+    forecast = {
+        "service_response": {
+            "weather.home": {"forecast": [{"temperature": -2, "private": "hidden"}]}
+        }
+    }
+    with (
+        patch.object(ha_client, "get_states", return_value=[room, weather]),
+        patch.object(ha_client, "get_history", side_effect=history),
+        patch.object(ha_client, "call_service", return_value=forecast) as call,
+    ):
+        run_agent("Проаналізуй опалення у ванній з урахуванням прогнозу", [], client, Settings())
+    call.assert_called_once_with(
+        Settings(),
+        "weather",
+        "get_forecasts",
+        {"entity_id": "weather.home", "type": "hourly"},
+        return_response=True,
+    )
+    results = [
+        msg["content"]
+        for msg in client.chat.call_args.kwargs["messages"]
+        if isinstance(msg, dict) and msg["role"] == "tool"
+    ]
+    assert "hidden" not in str(results)
+    assert json.loads(results[0])["entities"][0]["heating_minutes"] == 1440
+    assert json.loads(results[1])["forecast"] == [{"temperature": -2}]
