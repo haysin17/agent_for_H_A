@@ -33,7 +33,7 @@ def test_confirm_temperature_by_target_not_mode(target, expected):
     after = {**THERMOSTAT, "attributes": {"temperature": target}}
     with (
         patch.object(ha_client, "get_states", return_value=[THERMOSTAT]),
-        patch.object(ha_client, "get_state", side_effect=[THERMOSTAT, after]),
+        patch.object(ha_client, "get_state", side_effect=[THERMOSTAT, THERMOSTAT, after]),
         patch.object(ha_client, "call_service", return_value=[after]),
     ):
         invoke_tool(*LOOKUP, context)

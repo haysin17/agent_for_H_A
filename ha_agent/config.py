@@ -2,6 +2,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 READ_DOMAINS = frozenset(
     {"light", "switch", "sensor", "binary_sensor", "climate", "camera", "weather"}
@@ -39,6 +40,8 @@ class Settings:
     ha_timeout: int = 10
     ha_history_timeout: int = 30
     telegram_poll_timeout: int = 25
+    home_timezone: str = "Europe/Kyiv"
+    voice_model: str = ""
     max_steps: int = 8
     max_tool_calls: int = 12
     max_history_turns: int = 20
@@ -56,6 +59,8 @@ class Settings:
             model=os.getenv("OLLAMA_MODEL", "qwen3:14b").strip(),
             ha_url=os.getenv("HA_URL", "http://homeassistant:8123").rstrip("/"),
             ha_token=os.getenv("HA_TOKEN", "").strip(),
+            home_timezone=os.getenv("HA_TIME_ZONE", "Europe/Kyiv").strip(),
+            voice_model=os.getenv("WHISPER_MODEL", "").strip(),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_allowed_user_ids=os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip(),
         )
@@ -87,6 +92,10 @@ class Settings:
         ]
         if missing:
             raise RuntimeError("Задай обов'язкові змінні середовища: " + ", ".join(missing))
+        try:
+            ZoneInfo(self.home_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise RuntimeError("Перевір часовий пояс HA_TIME_ZONE.") from exc
         if not self.ha_url:
             raise RuntimeError("HA_URL не може бути порожнім.")
         if self.ollama_ca_cert and not Path(self.ollama_ca_cert).is_file():

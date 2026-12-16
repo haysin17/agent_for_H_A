@@ -2,6 +2,7 @@ import json
 import logging
 import ssl
 from collections.abc import Callable
+from threading import BoundedSemaphore
 from time import perf_counter
 
 import ollama
@@ -12,6 +13,7 @@ from .tools import Attachment, ToolContext, invoke_tool, ollama_tools
 
 logger = logging.getLogger(__name__)
 OLLAMA_TOOLS = ollama_tools()
+MODEL_SLOTS = BoundedSemaphore(2)
 
 
 def build_client(settings: Settings) -> ollama.Client:
@@ -150,6 +152,8 @@ def run_agent(
     settings: Settings,
     confirmation_callback: Callable[..., bool] | None = None,
     attachment_callback: Callable[[Attachment], object] | None = None,
+    *,
+    context: ToolContext | None = None,
 ) -> str:
     started = perf_counter()
     if not history:
@@ -157,22 +161,24 @@ def run_agent(
     trim_history(history, settings.max_history_turns)
     user_message = {"role": "user", "content": user_text}
     turn_messages = [*history, user_message]
-    context = ToolContext(
-        settings=settings,
-        user_text=user_text,
-        confirmation_callback=confirmation_callback,
-    )
+    context = context or ToolContext(settings, confirmation_callback)
+    context.user_text = user_text
 
     steps = 0
     for _ in range(settings.max_steps):
         steps += 1
-        response = client.chat(
-            model=settings.model,
-            messages=turn_messages,
-            tools=OLLAMA_TOOLS,
-            options={"temperature": 0.6, "num_ctx": 8192},
-            think=False,
-        )
+        with MODEL_SLOTS:
+            if context.cancel.is_set():
+                return "Запит скасовано."
+            response = client.chat(
+                model=settings.model,
+                messages=turn_messages,
+                tools=OLLAMA_TOOLS,
+                options={"temperature": 0.6, "num_ctx": 8192},
+                think=False,
+            )
+        if context.cancel.is_set():
+            return "Запит скасовано."
         message = response.message
         turn_messages.append(message)
 
@@ -184,6 +190,8 @@ def run_agent(
             )
             break
         answer = _run_tools(message.tool_calls, turn_messages, context, attachment_callback)
+        if context.cancel.is_set():
+            return "Запит скасовано."
         if answer is not None:
             break
     else:

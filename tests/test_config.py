@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from ha_agent.config import Settings
 
 
@@ -26,3 +28,17 @@ def test_settings_repr_omits_secret_values():
     assert "ollama-secret" not in representation
     assert "ha-secret" not in representation
     assert "telegram-secret" not in representation
+
+
+def test_invalid_home_timezone_is_reported(monkeypatch):
+    monkeypatch.setenv("HA_TIME_ZONE", "invalid/timezone")
+    monkeypatch.setenv("WHISPER_MODEL", " local-model ")
+    settings = Settings.from_env()
+    assert settings.voice_model == "local-model"
+    with pytest.raises(RuntimeError, match="HA_TIME_ZONE"):
+        Settings(
+            ollama_host="test",
+            ollama_key="test",
+            ha_token="test",
+            home_timezone=settings.home_timezone,
+        ).validate()

@@ -36,6 +36,7 @@ def test_health_check_reports_current_home_assistant_connection(
 ):
     response = ha_client.requests.Response()
     response.status_code = 200
+    response._content = b'{"message": "API running."}'
     with patch.object(
         ha_client.requests,
         "get",
@@ -103,3 +104,13 @@ def test_home_assistant_http_errors_are_structured_without_internal_url(
 
     assert result["error_code"] == error_code
     assert "http://" not in result["error"]
+
+
+@pytest.mark.parametrize("content", [b"<html>Login</html>", b'{"error":"bad gateway"}', b"null"])
+def test_health_check_rejects_proxy_page(make_context, content):
+    response = ha_client.requests.Response()
+    response.status_code = 200
+    response._content = content
+    with patch.object(ha_client.requests, "get", return_value=response):
+        result = invoke_tool("check_ha_connection", {}, make_context())
+    assert result["error_code"] == "home_assistant_unavailable"

@@ -15,6 +15,7 @@ SAFE_ATTRIBUTES = {
         "temperature_unit",
         "hvac_action",
         "hvac_modes",
+        "target_temp_step",
         "min_temp",
         "max_temp",
     },

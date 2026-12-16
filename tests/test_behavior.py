@@ -193,3 +193,18 @@ def test_individual_read_cache_is_cleared_even_on_write_timeout(make_context):
         assert invoke_tool(*write("light.kitchen"), context)["error_code"] == "execution_unknown"
         assert invoke_tool("get_state", args, context)["state"] == "on"
         assert get.call_count == 3
+
+
+def test_cancel_during_model_discards_tool_calls(make_context):
+    context = make_context()
+    client = Mock()
+
+    def cancel(**kwargs):
+        context.cancel.set()
+        return reply(write("light.kitchen"))
+
+    client.chat.side_effect = cancel
+    with patch("ha_agent.agent.invoke_tool") as invoke:
+        answer = run_agent("Увімкни light.kitchen", [], client, context.settings, context=context)
+    assert "скасовано" in answer
+    invoke.assert_not_called()

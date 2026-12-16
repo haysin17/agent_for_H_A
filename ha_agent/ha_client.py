@@ -80,6 +80,16 @@ def check_api_connection(settings: Settings) -> None:
         timeout=settings.ha_timeout,
     )
     _raise_for_status(response)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if (
+        response.status_code != 200
+        or not isinstance(payload, dict)
+        or payload.get("message") != "API running."
+    ):
+        raise HomeAssistantUnavailable("Не отримано очікуваної відповіді API Home Assistant.")
 
 
 def get_state(settings: Settings, entity_id: str) -> dict | None:

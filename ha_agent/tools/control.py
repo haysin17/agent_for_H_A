@@ -1,4 +1,5 @@
 import re
+from threading import Lock
 
 from .. import ha_client
 from ..config import (
@@ -11,6 +12,9 @@ from ..config import (
 )
 from .entities import list_entities, room_names
 from .registry import ToolContext, tool
+
+_busy: set[str] = set()
+_guard = Lock()
 
 
 def _validate_command(domain: str, service: str, entity_id: str, data: dict) -> dict | None:
@@ -230,7 +234,24 @@ def call_service(
     error = _check_target(domain, entity_id, context)
     if error:
         return error
-    state = ha_client.get_state(context.settings, entity_id)
+    with _guard:
+        if entity_id in _busy:
+            return {
+                "error_code": "device_busy",
+                "error": "Для цього пристрою вже виконується команда. Спробуй пізніше.",
+            }
+        _busy.add(entity_id)
+    try:
+        return _apply_command(domain, service, entity_id, data, context)
+    finally:
+        with _guard:
+            _busy.remove(entity_id)
+
+
+def _apply_command(
+    domain: str, service: str, entity_id: str, data: dict, context: ToolContext
+) -> dict:
+    state = context.read_state(entity_id, refresh=True)
     if state is None:
         context.clear_states()
         return _missing_entity(service, entity_id, context)
@@ -243,7 +264,10 @@ def call_service(
         }
 
     confirm = context.confirmation_callback
-    if domain in CONFIRM_DOMAINS and (
+    needs_confirmation = domain in CONFIRM_DOMAINS or context.confirm_all
+    if context.cancel.is_set():
+        return {"error_code": "cancelled", "error": "Запит скасовано."}
+    if needs_confirmation and (
         confirm is None or not confirm(domain, service, entity_id, data, name)
     ):
         return {
@@ -251,4 +275,24 @@ def call_service(
             "error_code": "confirmation_denied",
             "error": "користувач не підтвердив дію",
         }
+    if needs_confirmation:
+        fresh = ha_client.get_state(context.settings, entity_id)
+        if not fresh or _revision(fresh) != _revision(state):
+            return {
+                "error_code": "state_changed",
+                "error": "Стан пристрою змінився. Дію не виконано. Перевір стан і повтори запит.",
+            }
+        state = fresh
+    if context.cancel.is_set():
+        return {"error_code": "cancelled", "error": "Запит скасовано."}
     return {"name": name, **_execute(context, domain, service, entity_id, data, state)}
+
+
+def _revision(state: dict) -> tuple:
+    attrs = state.get("attributes") or {}
+    return (
+        state.get("state"),
+        attrs.get("temperature"),
+        attrs.get("brightness"),
+        attrs.get("friendly_name"),
+    )

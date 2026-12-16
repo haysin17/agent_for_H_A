@@ -1,0 +1,4 @@
+-r requirements.txt
+faster-whisper>=1.1
+# faster-whisper 1.2.1 передає av.open параметр metadata_errors, вилучений у PyAV 19.
+av<19

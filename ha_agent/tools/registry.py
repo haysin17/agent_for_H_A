@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from threading import Event
 
 import jsonschema
 
@@ -25,6 +26,9 @@ class ToolContext:
     pending_thermostat: bool = False
     user_text: str = field(default="", repr=False)
     tool_calls: int = 0
+    cancel: Event = field(default_factory=Event, repr=False)
+    confirm_all: bool = False
+    result_callback: Callable[[dict], None] | None = None
     _states: list[dict] | None = field(default=None, repr=False)
     _by_id: dict[str, dict] = field(default_factory=dict, repr=False)
 
@@ -38,8 +42,8 @@ class ToolContext:
             self._by_id = {state["entity_id"]: state for state in self._states}
         return self._states
 
-    def read_state(self, entity_id: str) -> dict | None:
-        if entity_id not in self._by_id:
+    def read_state(self, entity_id: str, *, refresh: bool = False) -> dict | None:
+        if refresh or entity_id not in self._by_id:
             state = ha_client.get_state(self.settings, entity_id)
             if state is None:
                 return None
@@ -86,6 +90,19 @@ def ollama_tools() -> list[dict]:
 
 
 def invoke_tool(name: str, arguments: dict, context: ToolContext) -> dict:
+    if context.cancel.is_set():
+        return {"ok": False, "error_code": "cancelled", "error": "Запит скасовано."}
+    result = {"error": "Результат дії невідомий. Перевір стан пристрою."}
+    try:
+        result = _invoke(name, arguments, context)
+        return result
+    finally:
+        if name == "call_service" and context.result_callback:
+            callback, context.result_callback = context.result_callback, None
+            callback(result)
+
+
+def _invoke(name: str, arguments: dict, context: ToolContext) -> dict:
     definition = REGISTRY.get(name)
     if definition is None:
         return {

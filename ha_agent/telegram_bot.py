@@ -1,17 +1,21 @@
-import json
 import logging
-import secrets
 import time
 import traceback
 from collections import deque
-from functools import partial
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from pathlib import Path
+from threading import Lock, Thread
 
 import requests
 from ollama import Client
 
 from .agent import run_agent
 from .config import Settings
+from .ha_client import HomeAssistantError
+from .telegram import menu, voice
+from .telegram.availability import Availability
+from .telegram.dialog import Dialog
 from .tools import Attachment
 
 logger = logging.getLogger(__name__)
@@ -35,6 +39,7 @@ class TelegramBot:
             raise RuntimeError("Задай змінну середовища TELEGRAM_BOT_TOKEN.")
         if not allowed_user_ids:
             raise RuntimeError("Задай TELEGRAM_ALLOWED_USER_IDS зі своїм Telegram user ID.")
+        self.token = token
         self.api_url = f"https://api.telegram.org/bot{token}"
         self.allowed_user_ids = allowed_user_ids
         self.poll_timeout = poll_timeout
@@ -58,13 +63,17 @@ class TelegramBot:
             raise RuntimeError(f"Telegram API відхилив запит {method}.")
         return result.get("result")
 
-    def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
+    def send_message(
+        self, chat_id: int, text: str, reply_markup: dict | None = None, *, silent: bool = False
+    ) -> dict:
         text = str(text or "Не вдалося отримати відповідь.")
         result = None
         while text:
             chunk, text = text[:4096], text[4096:]
             payload = {"chat_id": chat_id, "text": chunk}
-            if reply_markup is not None and result is None:
+            if silent:
+                payload["disable_notification"] = True
+            if reply_markup is not None and not text:
                 payload["reply_markup"] = reply_markup
             result = self._api_call("sendMessage", payload)
         return result
@@ -89,7 +98,7 @@ class TelegramBot:
     def _fetch_updates(self, timeout=None):
         if timeout is None:
             timeout = self.poll_timeout
-        payload = {"timeout": timeout}
+        payload = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         if self.offset is not None:
             payload["offset"] = self.offset
         updates = self._api_call("getUpdates", payload, timeout=timeout + 10)
@@ -106,162 +115,174 @@ class TelegramBot:
         self.pending_updates.extend(updates[1:])
         return updates[0]
 
-    def confirm_action(
-        self,
-        chat_id: int,
-        user_id: int,
-        domain: str,
-        service: str,
-        entity_id: str,
-        data: dict,
-        entity_name: str | None = None,
-    ) -> bool:
-        confirmation_token = secrets.token_urlsafe(8)
-        expected_answers = {
-            f"confirm:yes:{confirmation_token}": True,
-            f"confirm:no:{confirmation_token}": False,
-        }
-        markup = {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "Підтвердити",
-                        "callback_data": f"confirm:yes:{confirmation_token}",
-                    },
-                    {
-                        "text": "Скасувати",
-                        "callback_data": f"confirm:no:{confirmation_token}",
-                    },
-                ]
-            ]
-        }
-        target = f"{entity_name} ({entity_id})" if entity_name else entity_id
-        confirmation_message = self.send_message(
-            chat_id,
-            f"Підтвердити дію {domain}.{service} для {target}?\n"
-            f"Параметри: {json.dumps(data, ensure_ascii=False)}",
-            reply_markup=markup,
-        )
-        message_id = confirmation_message.get("message_id")
-        if message_id is None:
-            raise RuntimeError("Telegram не повернув ID повідомлення підтвердження.")
-        deadline = time.monotonic() + 180
-        while True:
-            remaining = int(deadline - time.monotonic())
-            if remaining <= 0:
-                self.send_message(chat_id, "Час підтвердження минув; дію не виконано.")
-                return False
-            updates = self._fetch_updates(timeout=min(self.poll_timeout, remaining))
-            for index, update in enumerate(updates):
-                query = update.get("callback_query")
-                if query is None:
-                    self.pending_updates.append(update)
-                    continue
-                message = query.get("message", {})
-                callback_chat_id = message.get("chat", {}).get("id")
-                callback_user_id = query.get("from", {}).get("id")
-                answer = query.get("data")
-                if (
-                    callback_chat_id != chat_id
-                    or callback_user_id != user_id
-                    or message.get("message_id") != message_id
-                    or answer not in expected_answers
-                ):
-                    self.pending_updates.append(update)
-                    continue
-                self.pending_updates.extend(updates[index + 1 :])
-                if time.monotonic() >= deadline:
-                    self.send_message(chat_id, "Час підтвердження минув. Дію не виконано.")
-                    return False
-                self._finish_confirmation(
-                    chat_id, message_id, query["id"], expected_answers[answer]
-                )
-                return expected_answers[answer]
 
-    def _finish_confirmation(
-        self, chat_id: int, message_id: int, query_id: str, approved: bool
-    ) -> None:
+class TelegramRuntime:
+    def __init__(self, bot: TelegramBot, settings: Settings, client: Client, monitor: Availability):
+        self.bot = bot
+        self.settings = settings
+        self.client = client
+        self.monitor = monitor
+        self.started = time.monotonic()
+        self.active = 0
+        self.lock = Lock()
+        self.chats = {}
+        self.workers = {}
+        self.jobs = {}
+        self.replies = ThreadPoolExecutor(max_workers=2)
+
+    def _dialog(self, chat_id, user_id):
+        key = (chat_id, user_id)
+        if key not in self.chats:
+            self.chats[key] = Dialog(self.bot, chat_id, user_id)
+            self.workers[key] = ThreadPoolExecutor(max_workers=1)
+            self.jobs[key] = []
+        return self.chats[key]
+
+    def _ack(self, query, accepted):
         try:
-            self._api_call(
+            self.bot._api_call(
                 "answerCallbackQuery",
                 {
-                    "callback_query_id": query_id,
-                    "text": "Дію підтверджено." if approved else "Дію скасовано.",
+                    "callback_query_id": query["id"],
+                    "text": "Прийнято" if accepted else "Кнопка неактивна. Відкрий /menu.",
                 },
-            )
-            self._api_call(
-                "editMessageReplyMarkup",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "reply_markup": {"inline_keyboard": []},
-                },
+                timeout=5,
             )
         except RuntimeError:
-            logger.warning("Не вдалося оновити кнопки Telegram після відповіді.")
+            logger.warning("Telegram не прийняв відповідь на кнопку.")
 
+    def dispatch(self, update: dict):
+        query = update.get("callback_query")
+        message = (query or update).get("message") or {}
+        user_id = (query or message).get("from", {}).get("id")
+        chat = message.get("chat", {})
+        if (
+            user_id not in self.bot.allowed_user_ids
+            or chat.get("type") != "private"
+            or not chat.get("id")
+        ):
+            return
+        try:
+            if not self.monitor.accept(update["update_id"]):
+                return
+        except OSError:
+            logger.error("Не вдалося зберегти номер Telegram-події. Команду пропущено.")
+            if (message.get("text") or "").strip().lower() == "/cancel":
+                self._dialog(chat["id"], user_id).reset_pending()
+            return
+        key = (chat["id"], user_id)
+        dialog = self._dialog(*key)
+        action = None
+        if query:
+            action = dialog.click(query)
+            self.replies.submit(self._ack, query, action is not None)
+            if not action:
+                return
+        elif (message.get("text") or "").strip().split("@", 1)[0].lower() == "/cancel":
+            dialog.reset_pending()
+            for job in self.jobs[key]:
+                job.cancel()
+            self.replies.submit(
+                self._reply,
+                dialog,
+                "Запит і чергу скасовано. Уже надіслані команди не можна відкликати.",
+            )
+            return
+        self.jobs[key] = [job for job in self.jobs[key] if not job.done()]
+        if len(self.jobs[key]) >= 8:
+            self.replies.submit(
+                self._reply, dialog, "Черга заповнена. Зачекай або скористайся /cancel."
+            )
+            return
+        job = self.workers[key].submit(self._process, dialog, dialog.cancel, message, action)
+        self.jobs[key].append(job)
 
-def _handle_update(
-    bot: TelegramBot, update: dict, histories: dict, settings: Settings, client: Client
-) -> None:
-    message = update.get("message")
-    if not message or not message.get("text"):
-        return
-    user_id = message.get("from", {}).get("id")
-    if user_id not in bot.allowed_user_ids or message.get("chat", {}).get("type") != "private":
-        return
-    chat_id = message["chat"]["id"]
-    text = message["text"].strip()
-    if not text:
-        return
-    history = histories.setdefault((chat_id, user_id), [])
-    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
-    try:
-        if command == "/start":
-            bot.send_message(chat_id, "Привіт! Напиши запит до агента Home Assistant.")
+    def _reply(self, dialog, text):
+        try:
+            self.bot.send_message(dialog.chat_id, text)
+        except RuntimeError:
+            logger.warning("Помилка надсилання відповіді Telegram.")
+
+    def _process(self, dialog, cancel, message, action):
+        if cancel.is_set():
             return
-        if command == "/reset":
-            history.clear()
-            bot.send_message(chat_id, "Історію розмови очищено.")
+        with self.lock:
+            self.active += 1
+        try:
+            self._handle(dialog, cancel, message, action)
+        except (HomeAssistantError, menu.MenuError, voice.VoiceError) as exc:
+            if not cancel.is_set():
+                self._reply(dialog, str(exc))
+        except Exception as exc:  # noqa: BLE001 - one failed request must not stop other chats
+            logger.error(
+                "Помилка обробки повідомлення Telegram: %s",
+                _format_exception_for_log(exc, self.settings),
+            )
+            if not cancel.is_set():
+                self._reply(
+                    dialog, "Не вдалося обробити запит. Перед повтором перевір стан пристрою."
+                )
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def _handle(self, dialog, cancel, message, action):
+        text = (message.get("text") or "").strip()
+        note = message.get("voice")
+        ctx = dialog.context(self.settings, cancel, voice=bool(note))
+        if not action and text.startswith("/"):
+            action = (text.split(maxsplit=1)[0].split("@", 1)[0][1:].lower(),)
+            if action[0] in {"device", "devices", "plot", "write"}:
+                action = ("help",)
+        if action:
+            return menu.show(self, dialog, ctx, action)
+        if note:
+            text = voice.transcribe(self.bot, note, self.settings)
+        if not text or cancel.is_set():
             return
+        history = dialog.history.copy()
         answer = run_agent(
             text,
             history,
-            client,
-            settings,
-            confirmation_callback=partial(bot.confirm_action, chat_id, user_id),
-            attachment_callback=partial(bot.send_attachment, chat_id),
+            self.client,
+            self.settings,
+            context=ctx,
+            attachment_callback=dialog.attach,
         )
-        bot.send_message(chat_id, answer)
-    except Exception as exc:  # noqa: BLE001 - keep polling after a failed update
-        logger.error(
-            "Помилка обробки Telegram-повідомлення:\n" + _format_exception_for_log(exc, settings)
-        )
-        try:
-            bot.send_message(
-                chat_id,
-                "Не вдалося обробити запит. Перевір журнали агента.",
-            )
-        except RuntimeError as send_error:
-            logger.warning("Не вдалося надіслати повідомлення про помилку: %s", send_error)
+        if not cancel.is_set():
+            dialog.history = history
+            dialog.send(answer)
+
+    def close(self):
+        self.monitor.stop.set()
+        for dialog in self.chats.values():
+            dialog.reset_pending()
+        for worker in self.workers.values():
+            worker.shutdown(cancel_futures=True)
+        self.replies.shutdown(cancel_futures=True)
 
 
 def run_telegram_bot(settings: Settings, client: Client) -> None:
     bot = TelegramBot(
-        settings.telegram_bot_token,
-        settings.telegram_user_ids,
-        settings.telegram_poll_timeout,
+        settings.telegram_bot_token, settings.telegram_user_ids, settings.telegram_poll_timeout
     )
-    histories = {}
+    bot_id = settings.telegram_bot_token.partition(":")[0]
+    if not bot_id.isdigit():
+        raise RuntimeError("Перевір формат TELEGRAM_BOT_TOKEN.")
+    monitor = Availability(settings, Path(".ha-agent") / f"telegram-{bot_id}.json")
+    runtime = TelegramRuntime(bot, settings, client, monitor)
+    watcher = Thread(target=monitor.run, args=(bot,), name="ha-availability")
+    watcher.start()
     logger.info("Telegram-бот агента запущений.")
-    while True:
-        try:
-            update = bot.next_update()
-        except RuntimeError as exc:
-            logger.warning("Помилка Telegram polling: %s", exc)
-            time.sleep(5)
-            continue
-        if update is None:
-            continue
-
-        _handle_update(bot, update, histories, settings, client)
+    try:
+        while True:
+            try:
+                update = bot.next_update()
+                if update:
+                    runtime.dispatch(update)
+            except RuntimeError as exc:
+                logger.warning("Помилка Telegram polling: %s", exc)
+                time.sleep(5)
+    finally:
+        runtime.close()
+        watcher.join()

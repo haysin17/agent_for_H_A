@@ -258,7 +258,8 @@ def test_agent_checks_climate_entities_before_setting_temperature():
 
     assert answer == "Температуру у ванній встановлено на 18 °C."
     get_states.assert_called_once()
-    get_state.assert_called_once_with(
+    assert get_state.call_count == 2
+    get_state.assert_called_with(
         Settings(ha_url="http://ha", ha_token="test-token"),
         "climate.tdeg_vanna",
     )
