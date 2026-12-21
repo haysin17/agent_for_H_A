@@ -19,6 +19,8 @@ SET = {
 }
 TOGGLE = {"domain": "light", "service": "toggle", "entity_id": "light.room"}
 LOOKUP = ("list_entities", {"domain": "climate"})
+MODE = {**SET, "service": "set_hvac_mode", "data": {"hvac_mode": "auto"}}
+HEATING = {**THERMOSTAT, "attributes": {"hvac_modes": ["heat", "off", "auto"]}}
 
 
 def chat(*calls):
@@ -60,6 +62,97 @@ def test_confirm_brightness(pct, state, brightness, expected):
     assert result["confirmed"] is expected
 
 
+@pytest.mark.parametrize(
+    "mode,confirmed,changed",
+    [
+        ("auto", True, True),
+        ("heat", False, False),
+        ("off", False, True),
+        ("unknown", None, None),
+    ],
+)
+def test_hvac_mode_requires_exact_state(mode, confirmed, changed):
+    ctx = ToolContext(Settings(), lambda *_: True)
+    after = {**HEATING, "state": mode}
+    with (
+        patch.object(ha_client, "get_states", return_value=[HEATING]),
+        patch.object(ha_client, "get_state", side_effect=[HEATING, HEATING, after]),
+        patch.object(ha_client, "call_service", return_value=[after]) as post,
+    ):
+        invoke_tool(*LOOKUP, ctx)
+        result = invoke_tool("call_service", MODE, ctx)
+        assert invoke_tool("call_service", MODE, ctx)["error_code"] == "duplicate_write"
+    post.assert_called_once_with(
+        Settings(), "climate", "set_hvac_mode", {"entity_id": "climate.room", "hvac_mode": "auto"}
+    )
+    assert result["ok"] and result["confirmed"] is confirmed and result["changed"] is changed
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {**MODE, "domain": "switch", "entity_id": "switch.room"},
+        {**MODE, "data": {}},
+        {**MODE, "data": {"hvac_mode": "cool"}},
+        {**MODE, "data": {"hvac_mode": ["auto"]}},
+        {**MODE, "data": {"hvac_mode": "heat", "temperature": 20}},
+        {**MODE, "data": {"hvac_mode": "off", "entity_id": "climate.other"}},
+    ],
+)
+def test_invalid_hvac_command_rejected_before_ha(args, make_context):
+    with (
+        patch.object(ha_client, "get_states") as read,
+        patch.object(ha_client, "call_service") as post,
+    ):
+        assert not invoke_tool("call_service", args, make_context())["ok"]
+    read.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("changed_during_confirmation", [False, True])
+def test_mode_must_be_supported_before_and_after_confirmation(changed_during_confirmation):
+    confirm = Mock(return_value=True)
+    ctx = ToolContext(Settings(), confirm)
+    limited = {**HEATING, "attributes": {"hvac_modes": ["heat", "off"]}}
+    reads = [HEATING, limited] if changed_during_confirmation else [limited]
+    with (
+        patch.object(ha_client, "get_states", return_value=[HEATING]),
+        patch.object(ha_client, "get_state", side_effect=reads),
+        patch.object(ha_client, "call_service") as post,
+    ):
+        invoke_tool(*LOOKUP, ctx)
+        result = invoke_tool("call_service", MODE, ctx)
+    assert not result["ok"]
+    assert confirm.call_count == int(changed_during_confirmation)
+    post.assert_not_called()
+
+
+def test_preset_rejected_if_dimmer_is_no_longer_supported(make_context):
+    args = {**TOGGLE, "service": "turn_on", "data": {"brightness_pct": 50}}
+    state = {"state": "off", "attributes": {"supported_color_modes": ["onoff"]}}
+    with (
+        patch.object(ha_client, "get_state", return_value=state),
+        patch.object(ha_client, "call_service") as post,
+    ):
+        assert not invoke_tool("call_service", args, make_context())["ok"]
+    post.assert_not_called()
+
+
+def test_voice_preset_cancelled_if_capability_changes(make_context):
+    args = {**TOGGLE, "service": "turn_on", "data": {"brightness_pct": 50}}
+    before = {"state": "on", "attributes": {"color_mode": "brightness"}}
+    after = {"state": "on", "attributes": {"color_mode": "onoff"}}
+    ctx = make_context(lambda *_: True)
+    ctx.confirm_all = True
+    with (
+        patch.object(ha_client, "get_state", side_effect=[before, after]),
+        patch.object(ha_client, "call_service", return_value=[]) as post,
+    ):
+        result = invoke_tool("call_service", args, ctx)
+    post.assert_not_called()
+    assert result["error_code"] == "state_changed"
+
+
 @pytest.mark.parametrize("error", [httpx.ReadTimeout("timeout"), httpx.ConnectError("offline")])
 def test_uncertain_toggle_cannot_be_replayed(error):
     context = ToolContext(Settings())
@@ -88,10 +181,11 @@ def test_duplicate_toggle_in_batch():
 
 
 @pytest.mark.parametrize("same_batch", [True, False])
-def test_lookup_must_be_visible_before_write(same_batch):
+@pytest.mark.parametrize("command", [SET, MODE])
+def test_lookup_must_be_visible_before_write(same_batch, command):
     client = Mock()
     states = [{**THERMOSTAT, "entity_id": f"climate.room_{i}"} for i in range(90)] + [THERMOSTAT]
-    change = ("call_service", SET)
+    change = ("call_service", command)
     client.chat.side_effect = (
         [chat(LOOKUP, change)] if same_batch else [chat(LOOKUP), chat(change)]
     ) + [chat()]

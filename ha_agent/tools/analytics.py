@@ -52,10 +52,15 @@ def _metric(state):
 
 @tool(
     "list_analytics_sensors",
-    "Доступні датчики для звітів про температуру, вологість, електроенергію й охоронні події.",
-    {},
+    "Датчики для звітів про температуру, вологість, електроенергію й охоронні події. Пошук за кімнатою, назвою або ID.",
+    {"search": {"type": "string", "maxLength": 100}},
 )
-def list_analytics_sensors(*, context: ToolContext) -> dict:
+def list_analytics_sensors(search: str | None = None, *, context: ToolContext) -> dict:
+    entities = _sensors(context, search)
+    return {"entities": entities[:100], "total": len(entities), "truncated": len(entities) > 100}
+
+
+def _sensors(context, search=None):
     entities = []
     for state in context.states():
         key = state["entity_id"]
@@ -63,16 +68,20 @@ def list_analytics_sensors(*, context: ToolContext) -> dict:
         if not metric or not is_valid_entity_id(key):
             continue
         attrs = state.get("attributes") or {}
+        name = str(attrs.get("friendly_name") or key)
+        if search and not context.areas.matches(search, key, name):
+            continue
         entities.append(
             {
                 "entity_id": key,
-                "name": str(attrs.get("friendly_name") or key)[:64],
+                "name": name[:64],
+                **context.areas.metadata(key),
                 "metric": metric[0],
                 "unit": metric[1],
                 "available": state.get("state") not in (None, "unknown", "unavailable"),
             }
         )
-    return {"entities": entities[:100], "total": len(entities), "truncated": len(entities) > 100}
+    return entities
 
 
 def _periods(period, zone):
@@ -299,8 +308,7 @@ def _heating_advice(rows, states):
 def home_report(
     period: str = "day", entity_ids: list[str] | None = None, *, context: ToolContext
 ) -> dict:
-    catalog = list_analytics_sensors(context=context)
-    by_id = {item["entity_id"]: item for item in catalog["entities"]}
+    by_id = {item["entity_id"]: item for item in _sensors(context)}
     keys = entity_ids or list(by_id)[:MAX_SENSORS]
     if any(key not in by_id for key in keys):
         return {
@@ -326,5 +334,5 @@ def home_report(
         "start": start,
         "end": end,
         "entities": rows,
-        "truncated": not entity_ids and catalog["total"] > len(keys),
+        "truncated": not entity_ids and len(by_id) > len(keys),
     }

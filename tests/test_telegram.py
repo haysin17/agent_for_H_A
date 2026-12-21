@@ -1,3 +1,4 @@
+import json
 import signal
 import wave
 from io import BytesIO
@@ -194,6 +195,38 @@ def test_corrupt_state_stops_startup_without_overwriting_file(tmp_path, raw):
     with pytest.raises(RuntimeError, match="state.json.*резервної копії"):
         Availability(Settings(), path)
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    "response,reason",
+    [
+        (httpx.Response(409, text="1:dummy"), "HTTP 409"),
+        (httpx.Response(200, text="1:dummy"), "JSON"),
+        (httpx.ReadTimeout("1:dummy"), "ReadTimeout"),
+    ],
+)
+def test_polling_failure_and_recovery_without_secrets(runtime, caplog, response, reason):
+    caplog.set_level("INFO", logger=telegram_bot.__name__)
+    request = httpx.Request("POST", f"{runtime.bot.api_url}/getUpdates")
+    if isinstance(response, httpx.Response):
+        response.request = request
+    recovered = httpx.Response(200, request=request, json={"ok": True, "result": []})
+    with (
+        patch.object(telegram_bot, "Availability", return_value=runtime.monitor),
+        patch.object(telegram_bot, "Thread"),
+        patch.object(telegram_bot.time, "sleep") as pause,
+        patch.object(
+            httpx.Client,
+            "post",
+            side_effect=[response, recovered, SystemExit],
+        ),
+        pytest.raises(SystemExit),
+    ):
+        telegram_bot.run_telegram_bot(runtime.settings, Mock())
+    pause.assert_called_once_with(5)
+    assert "getUpdates" in caplog.text and reason in caplog.text
+    assert "Опитування Telegram відновлено" in caplog.text
+    assert "1:dummy" not in caplog.text
 
 
 def test_sigterm_stops_polling_and_restores_handler(runtime):
@@ -397,6 +430,270 @@ def choose(runtime, i, action):
     dialog = runtime.chats[42, 42]
     token = next(k for k, v in dialog.buttons.items() if v == action)
     runtime.dispatch(click(i, token))
+
+
+def test_camera_click_and_refresh_send_fresh_private_photos(runtime, monkeypatch):
+    key = "camera.entrance"
+    monkeypatch.setenv("HA_TOKEN", "test-secret")
+    monkeypatch.setenv("HA_URL", "http://ha.internal:8123")
+    monkeypatch.setenv("HA_TIME_ZONE", "Europe/Kyiv")
+    monkeypatch.setenv("HA_DASHBOARD_URL", "https://ha.example.org/dashboard/home")
+    runtime.settings = Settings.from_env()
+    state = {
+        "entity_id": key,
+        "state": "idle",
+        "attributes": {
+            "friendly_name": "Вхід",
+            "supported_features": 3,
+            "entity_picture": "/api/camera_proxy/camera.entrance?token=private",
+        },
+    }
+    frames = []
+
+    def telegram(method, payload, **kwargs):
+        if method == "sendPhoto":
+            frames.append((payload, kwargs["files"]["photo"][1].read()))
+        return {"message_id": 77}
+
+    runtime.bot._api_call.side_effect = telegram
+    with (
+        patch.object(ha_client, "get_states", return_value=[state]),
+        patch.object(ha_client, "get_state", return_value=state),
+        patch.object(ha_client._http, "stream") as get,
+    ):
+        runtime.dispatch(message(1, "/cameras"))
+        drain(runtime)
+        get.assert_not_called()
+        for i, content in enumerate([b"\xff\xd8\xffone", b"\x89PNG\r\n\x1a\nsecond"], 2):
+            mime = "image/jpeg" if i == 2 else "image/png"
+            get.return_value.__enter__.return_value = httpx.Response(
+                200, headers={"Content-Type": mime}, content=content
+            )
+            choose(runtime, i, ("device", key))
+            drain(runtime)
+            payload, data = frames[-1]
+            assert data == content and payload["chat_id"] == 42
+            assert payload["protect_content"] == "true" and "Вхід" in payload["caption"]
+            assert "private" not in str(payload) and "test-secret" not in str(payload)
+            buttons = json.loads(payload["reply_markup"])["inline_keyboard"]
+            assert (
+                buttons[0][0]["url"]
+                == "https://ha.example.org/dashboard/home?more-info-entity-id=camera.entrance"
+            )
+            assert buttons[1][0]["callback_data"] in runtime.chats[42, 42].buttons
+    assert get.call_count == len(frames) == 2
+    get.assert_called_with(
+        "GET",
+        f"{runtime.settings.ha_url}/api/camera_proxy/{key}",
+        headers={"Authorization": f"Bearer {runtime.settings.ha_token}"},
+        timeout=runtime.settings.ha_timeout,
+        follow_redirects=False,
+    )
+    runtime.client.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["unavailable", "off", "unknown", "idle"])
+def test_camera_unavailable_or_snapshot_failed_keeps_refresh(runtime, state):
+    key = "camera.garage"
+    camera = {"entity_id": key, "state": state, "attributes": {"supported_features": 1}}
+    with (
+        patch.object(ha_client, "get_states", return_value=[camera]),
+        patch.object(ha_client, "get_state", return_value=camera),
+        patch.object(ha_client._http, "stream", side_effect=httpx.ReadTimeout("private")) as get,
+    ):
+        runtime.dispatch(message(1, "/cameras"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+    assert get.call_count == int(state == "idle")
+    _, text, markup = runtime.bot.send_message.call_args.args
+    assert "недоступн" in text and "private" not in text
+    assert not any("url" in button for row in markup["inline_keyboard"] for button in row)
+    assert ("device", key) in runtime.chats[42, 42].buttons.values()
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["https://user:pass@ha.example.org", "https://ha.example.org/?token=x", "file:///etc"]
+)
+def test_camera_link_never_uses_credentials_or_query(unsafe):
+    assert menu._camera_url(Settings(ha_dashboard_url=unsafe), "camera.front") is None
+
+
+def test_camera_without_snapshot_keeps_live_link_on_default_dashboard(runtime):
+    runtime.settings = Settings(ha_url="https://ha.example.org")
+    camera = {"entity_id": "camera.door", "state": "streaming", "attributes": {}}
+    with (
+        patch.object(ha_client, "get_states", return_value=[camera]),
+        patch.object(ha_client, "get_state", return_value=camera),
+        patch.object(
+            ha_client, "get_camera_image", side_effect=ha_client.HomeAssistantUnavailable("offline")
+        ),
+    ):
+        runtime.dispatch(message(1, "/cameras"))
+        drain(runtime)
+        choose(runtime, 2, ("device", "camera.door"))
+        drain(runtime)
+    _, text, markup = runtime.bot.send_message.call_args.args
+    assert "Знімок недоступний" in text
+    assert (
+        markup["inline_keyboard"][0][0]["url"]
+        == "https://ha.example.org/lovelace/0?more-info-entity-id=camera.door"
+    )
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_switch_menu_requires_confirmation_and_refreshes(runtime, approve):
+    key = "switch.heater"
+    state = {**OFF, "entity_id": key}
+    with (
+        patch.object(ha_client, "get_states", return_value=[state]),
+        patch.object(ha_client, "get_state", side_effect=[state, state, state, ON]),
+        patch.object(ha_client, "call_service", return_value=[ON]) as post,
+    ):
+        runtime.dispatch(message(1, "/switches"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+        dialog = runtime.chats[42, 42]
+        assert ("write", key, "turn_off") in dialog.buttons.values()
+        choose(runtime, 3, ("write", key, "turn_on"))
+        wait_button(dialog)
+        post.assert_not_called()
+        choose(runtime, 4, approve)
+        drain(runtime)
+    if approve:
+        post.assert_called_once_with(runtime.settings, "switch", "turn_on", {"entity_id": key})
+        assert ("write", key, "turn_off") in dialog.buttons.values()
+        assert "увімкнено" in runtime.bot.send_message.call_args.args[1].casefold()
+    else:
+        post.assert_not_called()
+    runtime.client.chat.assert_not_called()
+
+
+def test_dimmer_menu_sends_preset_and_refreshes_with_area(runtime):
+    key = "light.lamp"
+    attrs = {"friendly_name": "Лампа", "supported_color_modes": ["color_temp"]}
+    before = {"entity_id": key, "state": "off", "attributes": attrs}
+    after = {**before, "state": "on", "attributes": {**attrs, "brightness": 128}}
+    with (
+        patch.object(ha_client, "get_states", return_value=[before]),
+        patch.object(ha_client, "get_state", side_effect=[before, before, after]),
+        patch.object(ha_client, "call_service", return_value=[after]) as post,
+        patch.object(ha_client.Areas, "metadata", return_value={"area": "Тераса"}),
+    ):
+        runtime.dispatch(message(1, "/lights"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+        dialog = runtime.chats[42, 42]
+        assert [a[3] for a in dialog.buttons.values() if a[0] == "write" and len(a) == 4] == [
+            25,
+            50,
+            75,
+            100,
+        ]
+        choose(runtime, 3, ("write", key, "turn_on", 50))
+        drain(runtime)
+    post.assert_called_once_with(
+        runtime.settings, "light", "turn_on", {"entity_id": key, "brightness_pct": 50}
+    )
+    card = runtime.bot.send_message.call_args.args[1]
+    assert "Тераса" in card and "50%" in card and "✅" in card
+    runtime.client.chat.assert_not_called()
+
+
+def test_onoff_light_has_no_presets_and_failed_refresh_does_not_repeat(runtime):
+    key = "light.kitchen"
+    before = {"entity_id": key, "state": "off", "attributes": {"supported_color_modes": ["onoff"]}}
+    after = {**before, "state": "on"}
+    with (
+        patch.object(ha_client, "get_states", return_value=[before]),
+        patch.object(
+            ha_client,
+            "get_state",
+            side_effect=[before, before, ha_client.HomeAssistantUnavailable("offline")],
+        ),
+        patch.object(ha_client, "call_service", return_value=[after]) as post,
+    ):
+        runtime.dispatch(message(1, "/lights"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+        dialog = runtime.chats[42, 42]
+        assert not any(a[0] == "write" and len(a) == 4 for a in dialog.buttons.values())
+        choose(runtime, 3, ("write", key, "turn_on"))
+        drain(runtime)
+    post.assert_called_once()
+    text = runtime.bot.send_message.call_args.args[1]
+    assert "✅" in text and "Не вдалося оновити" in text
+    assert ("device", key) in dialog.buttons.values()
+
+
+@pytest.mark.parametrize(
+    "current,target,old_label,new_label",
+    [
+        ("heat", "auto", "Нагрів", "Авто"),
+        ("auto", "off", "Авто", "Вимкнено"),
+        ("off", "heat", "Вимкнено", "Нагрів"),
+    ],
+)
+def test_hvac_buttons_and_confirmation_use_supported_modes(
+    runtime, current, target, old_label, new_label
+):
+    key = "climate.heater"
+    before = {
+        "entity_id": key,
+        "state": current,
+        "attributes": {"hvac_modes": [current, target, "cool"]},
+    }
+    after = {**before, "state": target}
+    with (
+        patch.object(ha_client, "get_states", return_value=[before]),
+        patch.object(ha_client, "get_state", side_effect=[before, before, before, after]),
+        patch.object(ha_client, "call_service", return_value=[after]) as post,
+    ):
+        runtime.dispatch(message(1, "/climate"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+        dialog = runtime.chats[42, 42]
+        assert {a[-1] for a in dialog.buttons.values() if a[0] == "write"} == {current, target}
+        choose(runtime, 3, ("write", key, "set_hvac_mode", target))
+        wait_button(dialog)
+        post.assert_not_called()
+        prompt = runtime.bot.send_message.call_args.args[1]
+        assert f"{old_label} → {new_label}" in prompt
+        choose(runtime, 4, True)
+        drain(runtime)
+    post.assert_called_once_with(
+        runtime.settings, "climate", "set_hvac_mode", {"entity_id": key, "hvac_mode": target}
+    )
+    assert f"Режим · {new_label}" in runtime.bot.send_message.call_args.args[1]
+    runtime.client.chat.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "key,status",
+    [
+        ("switch.plug", "unavailable"),
+        ("light.lamp", "unknown"),
+        ("climate.unit", "unavailable"),
+    ],
+)
+def test_unavailable_card_has_no_writes(runtime, key, status):
+    state = {
+        "state": status,
+        "attributes": {
+            "temperature": 20,
+            "hvac_modes": ["off"],
+            "supported_color_modes": ["brightness"],
+        },
+    }
+    dialog = runtime._dialog(42, 42)
+    with patch.object(ha_client, "get_state", return_value=state):
+        menu.show(runtime, dialog, ToolContext(runtime.settings), ("device", key))
+    assert ("device", key) in dialog.buttons.values()
+    assert not any(a[0] == "write" for a in dialog.buttons.values())
 
 
 def test_alert_settings_and_failed_save(runtime):

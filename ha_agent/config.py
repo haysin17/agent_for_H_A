@@ -9,7 +9,9 @@ READ_DOMAINS = frozenset(
 )
 CONTROL_DOMAINS = frozenset({"light", "switch", "climate"})
 CONFIRM_DOMAINS = frozenset({"climate", "switch"})
-ALLOWED_SERVICES = frozenset({"turn_on", "turn_off", "toggle", "set_temperature"})
+CLIMATE_SERVICES = ("set_temperature", "set_hvac_mode")
+HVAC_MODES = ("heat", "auto", "off")
+ALLOWED_SERVICES = frozenset({"turn_on", "turn_off", "toggle", *CLIMATE_SERVICES})
 SERVICE_DATA_RULES = {
     ("light", "turn_on"): {"brightness_pct": (0, 100)},
     ("climate", "set_temperature"): {"temperature": (5, 30)},
@@ -47,6 +49,7 @@ class Settings:
     max_history_turns: int = 20
     max_tool_output_chars: int = 3500
     state_dir: Path = Path(".ha-agent")
+    ha_dashboard_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -59,6 +62,7 @@ class Settings:
             ollama_ca_cert=(cert or "").strip() or None,
             model=os.getenv("OLLAMA_MODEL", "qwen3:14b").strip(),
             ha_url=os.getenv("HA_URL", "http://homeassistant:8123").rstrip("/"),
+            ha_dashboard_url=os.getenv("HA_DASHBOARD_URL", "").strip(),
             ha_token=os.getenv("HA_TOKEN", "").strip(),
             home_timezone=os.getenv("HA_TIME_ZONE", "Europe/Kyiv").strip(),
             voice_model=os.getenv("WHISPER_MODEL", "").strip(),

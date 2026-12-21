@@ -1,13 +1,23 @@
 import atexit
+import json
+import logging
+from contextlib import closing
 from datetime import datetime
-from urllib.parse import quote
+from threading import Lock
+from time import monotonic
+from urllib.parse import quote, urlsplit
 
 import httpx
+import websocket
 
-from .config import Settings
+from .areas import Areas
+from .config import Settings, is_valid_entity_id
 
 _http = httpx.Client()
 atexit.register(_http.close)
+_area_lock = Lock()
+_area_cache = None
+MAX_CAMERA_BYTES = 10_000_000
 
 
 class HomeAssistantError(RuntimeError):
@@ -27,6 +37,60 @@ class HomeAssistantAPIError(HomeAssistantError):
 
 def _headers(settings: Settings):
     return {"Authorization": f"Bearer {settings.ha_token}"}
+
+
+def _receive(ws, expected):
+    message = json.loads(ws.recv())
+    if not isinstance(message, dict) or message.get("type") != expected:
+        raise ValueError
+    return message
+
+
+def _read_areas(settings: Settings) -> Areas:
+    url = urlsplit(settings.ha_url)
+    scheme = {"http": "ws", "https": "wss"}[url.scheme]
+    endpoint = url._replace(scheme=scheme, path=url.path.rstrip("/") + "/api/websocket").geturl()
+    with closing(
+        websocket.create_connection(
+            endpoint, timeout=min(3, settings.ha_timeout), redirect_limit=0, suppress_origin=True
+        )
+    ) as ws:
+        _receive(ws, "auth_required")
+        ws.send(json.dumps({"type": "auth", "access_token": settings.ha_token}))
+        _receive(ws, "auth_ok")
+        registries = []
+        for number, kind in enumerate(("area", "device", "entity"), 1):
+            ws.send(json.dumps({"id": number, "type": f"config/{kind}_registry/list"}))
+            reply = _receive(ws, "result")
+            if reply.get("id") != number or reply.get("success") is not True:
+                raise ValueError
+            rows = reply["result"]
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError
+            registries.append(rows)
+    return Areas(*registries)
+
+
+def get_areas(settings: Settings) -> Areas:
+    global _area_cache
+    if not settings.ha_token:
+        return Areas()
+    key = (settings.ha_url, settings.ha_token)
+    with _area_lock:
+        if _area_cache is not None:
+            owner, expires, areas = _area_cache
+            if owner == key and monotonic() < expires:
+                return areas
+        try:
+            areas = _read_areas(settings)
+            ttl = 300
+        except (OSError, websocket.WebSocketException, ValueError, TypeError, KeyError):
+            logging.getLogger(__name__).warning(
+                "Реєстр кімнат HA недоступний. Пошук за назвами та ID сутностей."
+            )
+            areas, ttl = Areas(), 30
+        _area_cache = (key, monotonic() + ttl, areas)
+        return areas
 
 
 def _request(request_function, *args, **kwargs):
@@ -107,6 +171,38 @@ def get_state(settings: Settings, entity_id: str) -> dict | None:
         return None
     _raise_for_status(response)
     return response.json()
+
+
+def get_camera_image(settings: Settings, entity_id: str) -> tuple[str, bytes]:
+    if not is_valid_entity_id(entity_id) or not entity_id.startswith("camera."):
+        raise ValueError("Некоректний ID камери.")
+    image = bytearray()
+    try:
+        with _http.stream(
+            "GET",
+            f"{settings.ha_url}/api/camera_proxy/{entity_id}",
+            headers=_headers(settings),
+            timeout=settings.ha_timeout,
+            follow_redirects=False,
+        ) as response:
+            _raise_for_status(response)
+            media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            signature = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}.get(
+                media_type
+            )
+            if not signature:
+                raise HomeAssistantAPIError("camera_format", "Камера не повернула JPEG або PNG.")
+            for chunk in response.iter_bytes(65536):
+                if len(image) + len(chunk) > MAX_CAMERA_BYTES:
+                    raise HomeAssistantAPIError(
+                        "camera_size", "Знімок завеликий для Telegram (понад 10 МБ)."
+                    )
+                image.extend(chunk)
+    except httpx.RequestError:
+        raise HomeAssistantUnavailable("Не вдалося завантажити знімок із Home Assistant.") from None
+    if not image.startswith(signature):
+        raise HomeAssistantAPIError("camera_format", "Камера повернула некоректне зображення.")
+    return media_type, bytes(image)
 
 
 def get_history(

@@ -1,3 +1,4 @@
+import json
 import logging
 import signal
 import time
@@ -56,10 +57,15 @@ class TelegramBot:
                 files=files,
                 timeout=timeout,
             )
-            response.raise_for_status()
+        except (httpx.HTTPError, ValueError) as exc:
+            # Текст винятку може містити URL з токеном бота.
+            raise RuntimeError(f"Telegram API {method} ({type(exc).__name__}).") from None
+        if not response.is_success:
+            raise RuntimeError(f"Telegram API {method} (HTTP {response.status_code}).")
+        try:
             result = response.json()
-        except (httpx.HTTPError, ValueError):
-            raise RuntimeError(f"Telegram API запит {method} завершився помилкою.") from None
+        except ValueError:
+            raise RuntimeError(f"Telegram API {method} повернув некоректний JSON.") from None
         if not isinstance(result, dict) or not result.get("ok"):
             raise RuntimeError(f"Telegram API відхилив запит {method}.")
         return result.get("result")
@@ -79,14 +85,18 @@ class TelegramBot:
             result = self._api_call("sendMessage", payload)
         return result
 
-    def send_attachment(self, chat_id: int, attachment: Attachment) -> dict:
+    def send_attachment(self, chat_id: int, attachment: Attachment, reply_markup=None) -> dict:
         is_photo = attachment.media_type in {"image/jpeg", "image/png"}
         method = "sendPhoto" if is_photo else "sendDocument"
         field = "photo" if is_photo else "document"
+        payload = {"chat_id": chat_id, "caption": attachment.caption}
+        if reply_markup:
+            payload["reply_markup"] = json.dumps(reply_markup)
+            payload["protect_content"] = "true"
         with BytesIO(attachment.content) as file:
             return self._api_call(
                 method,
-                {"chat_id": chat_id, "caption": attachment.caption},
+                payload,
                 files={
                     field: (
                         attachment.filename,
@@ -296,14 +306,23 @@ def run_telegram_bot(settings: Settings, client: Client) -> None:
     try:
         if current_thread() is main_thread():
             previous = signal.signal(signal.SIGTERM, _terminate)
+        polling_failed = False
         while True:
             try:
                 update = bot.next_update()
-                if update:
-                    runtime.dispatch(update)
             except RuntimeError as exc:
-                logger.warning("Помилка Telegram polling: %s", exc)
+                polling_failed = True
+                logger.warning("Помилка опитування Telegram. %s Повтор через 5 с.", exc)
                 time.sleep(5)
+                continue
+            if polling_failed:
+                logger.info("Опитування Telegram відновлено.")
+                polling_failed = False
+            if update:
+                try:
+                    runtime.dispatch(update)
+                except RuntimeError as exc:
+                    logger.warning("Помилка обробки події Telegram (%s).", type(exc).__name__)
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)

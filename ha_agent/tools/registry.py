@@ -1,10 +1,12 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from threading import Event
 
 import jsonschema
 
 from .. import ha_client
+from ..areas import Areas
 from ..config import Settings
 from ..ha_client import HomeAssistantError
 
@@ -32,6 +34,10 @@ class ToolContext:
     result_callback: Callable[[dict], None] | None = None
     _states: list[dict] | None = field(default=None, repr=False)
     _by_id: dict[str, dict] = field(default_factory=dict, repr=False)
+
+    @cached_property
+    def areas(self) -> Areas:
+        return ha_client.get_areas(self.settings)
 
     def clear_states(self) -> None:
         self._states = None

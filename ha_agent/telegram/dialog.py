@@ -4,9 +4,11 @@ from dataclasses import dataclass, field
 from threading import Event, Lock
 from time import monotonic
 
-from ..tools import ToolContext
+from ..tools import Attachment, ToolContext
 
 logger = logging.getLogger(__name__)
+
+HVAC_LABELS = {"heat": "Нагрів", "auto": "Авто", "off": "Вимкнено"}
 
 
 @dataclass
@@ -45,21 +47,27 @@ class Dialog:
         if not self.running.is_set():
             self.bot.send_attachment(self.chat_id, attachment)
 
-    def send(self, text, rows=(), *, question=None):
+    def send(self, text: str | Attachment, rows=(), *, question=None):
         if self.running.is_set():
             return None
         if not rows:
+            if isinstance(text, Attachment):
+                return self.attach(text)
             return self.bot.send_message(self.chat_id, text)
         buttons = {}
         keyboard = []
         for row in rows:
             keys = []
             for label, action in row:
+                if isinstance(action, str):
+                    keys.append({"text": label[:64], "url": action})
+                    continue
                 token = secrets.token_urlsafe(12)
                 buttons[token] = action
                 keys.append({"text": label[:64], "callback_data": token})
             keyboard.append(keys)
-        message = self.bot.send_message(self.chat_id, text, {"inline_keyboard": keyboard})
+        send = self.bot.send_attachment if isinstance(text, Attachment) else self.bot.send_message
+        message = send(self.chat_id, text, {"inline_keyboard": keyboard})
         if question:
             question.message_id = message["message_id"]
         with self.lock:
@@ -113,9 +121,18 @@ class Dialog:
             "turn_on": "Увімкнути",
             "turn_off": "Вимкнути",
             "set_temperature": "Змінити задану температуру",
+            "set_hvac_mode": "Змінити режим термостата",
         }[service]
         details = f"{action} · {name[:150]} ({key})"
-        if "temperature" in data:
+        area = context.areas.metadata(key).get("area")
+        if area:
+            details += f"\nКімната · {area}"
+        if "hvac_mode" in data:
+            current = state.get("state", "—")
+            details += (
+                f"\nРежим · {HVAC_LABELS.get(current, current)} → {HVAC_LABELS[data['hvac_mode']]}"
+            )
+        elif "temperature" in data:
             unit = attrs.get("temperature_unit", "")
             details += f"\nЗараз {attrs.get('current_temperature', '—')} {unit}\nЗадано {attrs.get('temperature', '—')} → {data['temperature']} {unit}"
         elif "brightness_pct" in data:

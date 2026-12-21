@@ -9,7 +9,7 @@ from time import perf_counter
 import httpx
 import ollama
 
-from .config import Settings
+from .config import CLIMATE_SERVICES, Settings
 from .prompts import SYSTEM
 from .tools import Attachment, ToolContext, invoke_tool, ollama_tools
 from .tools.registry import REPORT_TOOLS
@@ -137,7 +137,7 @@ def _run_tools(calls, messages: list, context: ToolContext, attachment_callback)
             )
             context.climate_entity_ids = frozenset()
         if name == "call_service":
-            if arguments.get("service") == "set_temperature":
+            if arguments.get("service") in CLIMATE_SERVICES:
                 context.pending_thermostat = not output["ok"]
             reason = _stop_reason(output)
             if reason:
@@ -191,7 +191,7 @@ def run_agent(
 
         if not message.tool_calls:
             answer = (
-                "Задану температуру не змінено. Уточни, будь ласка, назву термостата чи кімнати."
+                "Налаштування термостата не змінено. Уточни, будь ласка, назву термостата чи кімнати."
                 if context.pending_thermostat
                 else message.content or ""
             )

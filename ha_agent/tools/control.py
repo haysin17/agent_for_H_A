@@ -4,13 +4,15 @@ from threading import Lock
 from .. import ha_client
 from ..config import (
     ALLOWED_SERVICES,
+    CLIMATE_SERVICES,
     CONFIRM_DOMAINS,
     CONTROL_DOMAINS,
     ENTITY_ID_SCHEMA,
+    HVAC_MODES,
     SERVICE_DATA_RULES,
     is_valid_entity_id,
 )
-from .entities import list_entities, room_names
+from .entities import list_entities, supported_hvac_modes, supports_brightness
 from .registry import ToolContext, tool
 
 _busy: set[str] = set()
@@ -20,13 +22,22 @@ _guard = Lock()
 def _validate_command(domain: str, service: str, entity_id: str, data: dict) -> dict | None:
     if domain not in CONTROL_DOMAINS or service not in ALLOWED_SERVICES:
         return {"error": "дія заборонена"}
-    if service == "set_temperature" and domain != "climate":
-        return {"error": "set_temperature дозволено лише для climate"}
+    if service in CLIMATE_SERVICES and domain != "climate":
+        return {"error": f"{service} дозволено лише для climate"}
     if not is_valid_entity_id(entity_id):
         return {"error": "некоректний entity_id"}
     if not entity_id.startswith(domain + "."):
         return {"error": "entity_id не відповідає домену"}
+    return _validate_data(domain, service, data)
 
+
+def _validate_data(domain: str, service: str, data: dict) -> dict | None:
+    if service == "set_hvac_mode":
+        if set(data) != {"hvac_mode"} or data["hvac_mode"] not in HVAC_MODES:
+            return {
+                "error": "Для set_hvac_mode передай лише hvac_mode зі значенням heat, auto або off."
+            }
+        return None
     if service == "set_temperature" and "temperature" not in data:
         return {"error": "temperature є обов'язковим для set_temperature"}
 
@@ -56,27 +67,29 @@ def _check_target(domain: str, entity_id: str, context: ToolContext) -> dict | N
     explicit = set(re.findall(r"\b(?:climate|light|switch)\.[a-z0-9_]+\b", text))
     if entity_id in explicit:
         return None
-    rooms = room_names(text)
+    mentions = context.areas.mentions(text)
+    rooms = set().union(*mentions)
     named = set()
     candidates = {}
     for state in context.states():
         key = state["entity_id"]
         if key.startswith(domain + "."):
             name = (state.get("attributes") or {}).get("friendly_name") or ""
-            candidates[key] = room_names(f"{key} {name}")
+            candidates[key] = context.areas.locations(key, name)
             if name and re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", text):
                 named.add(key)
-    target_rooms = rooms & candidates.get(entity_id, set())
-    matches = [
-        key for key, locations in candidates.items() if not rooms or target_rooms & locations
-    ]
+    locations = candidates.get(entity_id, set())
+    target_rooms = rooms & locations
+    matches = [key for key, places in candidates.items() if not rooms or target_rooms & places]
     if named:
-        resolved = named == {entity_id} and target_rooms == rooms
+        resolved = named.intersection(matches) == {entity_id} and target_rooms == rooms
     else:
         resolved = bool(rooms) and matches == [entity_id]
-    if not explicit and resolved:
+    ambiguous = len(locations) > 1 or any(len(options) > 1 for options in mentions)
+    if not explicit and resolved and not ambiguous:
         return None
-    choices = ", ".join((matches or list(candidates))[:6])
+    nearby = [key for key, places in candidates.items() if rooms & places]
+    choices = ", ".join((nearby or list(candidates))[:6])
     return {
         "ok": False,
         "error_code": "target_ambiguous",
@@ -104,7 +117,7 @@ def _check_thermostat(entity_id: str, context: ToolContext) -> dict | None:
 
 
 def _missing_entity(service: str, entity_id: str, context: ToolContext) -> dict:
-    if service == "set_temperature":
+    if service in CLIMATE_SERVICES:
         available = list_entities("climate", context=context)
         return {
             **available,
@@ -127,10 +140,12 @@ def _is_on(state: dict) -> bool | None:
     return None if value in (None, "unknown", "unavailable") else value != "off"
 
 
-def _observed(state: dict, data: dict) -> float | bool | None:
+def _observed(state: dict, data: dict) -> float | bool | str | None:
     on = _is_on(state)
     if on is None:
         return None
+    if "hvac_mode" in data:
+        return state["state"]
     attributes = state.get("attributes") or {}
     if "temperature" in data:
         return attributes.get("temperature")
@@ -144,7 +159,9 @@ def _observed(state: dict, data: dict) -> float | bool | None:
 def _result(before: dict, after: dict, service: str, data: dict) -> dict:
     old = _observed(before, data)
     new = _observed(after, data)
-    if service == "set_temperature":
+    if service == "set_hvac_mode":
+        target = data["hvac_mode"]
+    elif service == "set_temperature":
         target = data["temperature"]
     elif "brightness_pct" in data:
         target = (
@@ -189,7 +206,7 @@ def _execute(
     result = _result(state, after, service, data)
     if result["confirmed"] is not True:
         try:
-            current = ha_client.get_state(context.settings, entity_id)
+            current = context.read_state(entity_id, refresh=True)
         except (ha_client.HomeAssistantError, ValueError):
             current = None
         if current:
@@ -208,7 +225,7 @@ def _unknown_result(entity_id: str) -> dict:
 
 @tool(
     "call_service",
-    "Виконати дію: turn_on, turn_off, toggle або set_temperature. Додаткові параметри (наприклад temperature чи brightness_pct) передавай у data.",
+    "Виконати turn_on, turn_off, toggle, set_temperature або set_hvac_mode. У data передавай brightness_pct для світла, temperature для температури або hvac_mode (heat, auto, off) для режиму термостата.",
     {
         "domain": {"type": "string", "enum": sorted(CONTROL_DOMAINS)},
         "service": {"type": "string", "enum": sorted(ALLOWED_SERVICES)},
@@ -230,7 +247,7 @@ def call_service(
             "error_code": "duplicate_write",
             "error": "Команду для цього пристрою вже надсилали. Перевір стан через get_state.",
         }
-    if service == "set_temperature":
+    if service in CLIMATE_SERVICES:
         error = _check_thermostat(entity_id, context)
         if error:
             return error
@@ -259,12 +276,20 @@ def _apply_command(
     if state is None:
         context.clear_states()
         return _missing_entity(service, entity_id, context)
-    name = (state.get("attributes") or {}).get("friendly_name") or entity_id
-    if state.get("state") == "unavailable":
+    attrs = state.get("attributes") or {}
+    name = attrs.get("friendly_name") or entity_id
+    if state.get("state") in ("unavailable", "unknown"):
         return {
             "ok": False,
             "error_code": "entity_unavailable",
             "error": f"{name} зараз недоступний.",
+        }
+    if "hvac_mode" in data and data["hvac_mode"] not in supported_hvac_modes(attrs):
+        return {"error_code": "unsupported_mode", "error": "Термостат не підтримує цей режим."}
+    if "brightness_pct" in data and not supports_brightness(attrs):
+        return {
+            "error_code": "unsupported_brightness",
+            "error": "Регулювання яскравості недоступне.",
         }
 
     confirm = context.confirmation_callback
@@ -299,4 +324,6 @@ def _revision(state: dict) -> tuple:
         attrs.get("temperature"),
         attrs.get("brightness"),
         attrs.get("friendly_name"),
+        attrs.get("hvac_modes"),
+        supports_brightness(attrs),
     )

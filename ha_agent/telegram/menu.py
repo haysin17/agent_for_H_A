@@ -1,21 +1,25 @@
 from datetime import datetime
 from math import isfinite
 from time import monotonic
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from httpx import TransportError
 from ollama import RequestError, ResponseError
 
 from .. import ha_client
-from ..tools import invoke_tool
+from ..tools import Attachment, invoke_tool
 from ..tools.analytics import MAX_SENSORS
+from ..tools.entities import supported_hvac_modes, supports_brightness
 from ..tools.history import chart
-from .dialog import result_text
+from .dialog import HVAC_LABELS, result_text
 
 
 class MenuError(ValueError):
     pass
 
 
+CAMERA_STREAM = 2  # CameraEntityFeature.STREAM у Home Assistant
 HOME = ("🏠 Меню", ("menu",))
 MENU = [
     [("🌡 Температура", ("temperature",)), ("🌤 Погода", ("weather",))],
@@ -23,7 +27,7 @@ MENU = [
     [("📈 Графіки", ("charts",)), ("📷 Камери", ("cameras",))],
     [("🔔 Доступність HA", ("alerts",)), ("⚙️ Система", ("status",))],
     [("📊 Звіт", ("report",)), ("Датчики", ("sensors",))],
-    [("Довідка", ("help",))],
+    [("🔌 Вимикачі", ("switches",)), ("Довідка", ("help",))],
 ]
 HELP = """🏠 Команди
 /menu — головне меню
@@ -31,8 +35,9 @@ HELP = """🏠 Команди
 /temperature — температури
 /weather — погода
 /lights — освітлення
+/switches — вимикачі
 /climate — опалення
-/cameras — стани камер
+/cameras — знімки камер і прямий ефір у HA
 /charts — графіки за 6–168 год
 /report — звіт за 24 години, вчора або 7 днів
 /sensors — вибір датчиків для порівняння
@@ -87,7 +92,11 @@ def _items(ctx, domain):
 
 
 def _name(item):
-    return str(item.get("name") or item["entity_id"])[:54]
+    name = str(item.get("name") or item["entity_id"])
+    area = item.get("area")
+    if area and area.casefold() not in name.casefold():
+        name = f"{area} · {name}"
+    return name[:54]
 
 
 def _page(dialog, title, rows, route, page):
@@ -110,8 +119,9 @@ def _devices(dialog, ctx, domain, page=0):
         rows.append([(label, ("device", key))])
     title = {
         "light": "💡 Світло",
+        "switch": "🔌 Вимикачі",
         "climate": "🔥 Термостати",
-        "camera": "📷 Стани камер",
+        "camera": "📷 Вибери камеру для знімка",
         "weather": "🌤 Погода",
     }[domain]
     if result["truncated"]:
@@ -159,39 +169,132 @@ def _targets(attrs):
     )
 
 
-def _device(dialog, ctx, key):
+def _climate_controls(key, attrs, current):
+    choices = []
+    for value in _targets(attrs):
+        label = f"{value:g}°"
+        delta = round(value - attrs["temperature"], 3)
+        if abs(delta) == attrs.get("target_temp_step", 0.5):
+            label = f"{delta:+g}° → {label}"
+        choices.append((label, ("write", key, "set_temperature", value)))
+    rows = [choices[i : i + 3] for i in range(0, len(choices), 3)]
+    modes = []
+    for mode in supported_hvac_modes(attrs):
+        label = "Вимкнути" if mode == "off" else HVAC_LABELS[mode]
+        if mode == current:
+            label = "✓ " + HVAC_LABELS[mode]
+        modes.append((label, ("write", key, "set_hvac_mode", mode)))
+    if modes:
+        rows.append(modes)
+    return rows
+
+
+def _camera_url(settings, key):
+    dashboard = settings.ha_dashboard_url or f"{settings.ha_url}/lovelace/0"
+    try:
+        url = urlsplit(dashboard)
+        if (
+            url.scheme in ("http", "https")
+            and url.hostname
+            and ("." in url.hostname or ":" in url.hostname)
+            and url.username is None
+            and not url.query
+            and not url.fragment
+        ):
+            return f"{dashboard}?more-info-entity-id={key}"
+    except ValueError:
+        pass
+    return None
+
+
+def _camera(dialog, ctx, key, name, state, attrs):
+    rows = [
+        [("🔄 Новий кадр", ("device", key))],
+        [("◀ Камери", ("devices", "camera")), HOME],
+    ]
+    if state in (None, "unavailable", "unknown", "off"):
+        return dialog.send(f"📷 {name}\nКамера вимкнена або недоступна.", rows)
+    caption = f"📷 {name}\n{key}"
+    features = attrs.get("supported_features")
+    if state == "streaming" or (type(features) is int and features & CAMERA_STREAM):
+        url = _camera_url(ctx.settings, key)
+        if url:
+            rows.insert(0, [("🔴 Прямий ефір у HA", url)])
+        else:
+            caption += "\nДля ефіру вкажи адресу панелі HA в HA_DASHBOARD_URL."
+    try:
+        media_type, image = ha_client.get_camera_image(ctx.settings, key)
+    except ha_client.HomeAssistantError as exc:
+        return dialog.send(f"{caption}\nЗнімок недоступний. {exc}", rows)
+    extension = "jpg" if media_type == "image/jpeg" else "png"
+    now = datetime.now(ZoneInfo(ctx.settings.home_timezone))
+    photo = Attachment(
+        f"{key}.{extension}", media_type, image, f"{caption}\nОтримано о {now:%H:%M:%S}"
+    )
+    try:
+        return dialog.send(photo, rows)
+    except RuntimeError:
+        dialog.send(f"📷 {name}\nНе вдалося надіслати фото в Telegram.", rows[-2:])
+
+
+def _device(dialog, ctx, key, notice=""):
     domain = key.split(".")[0]
     result = invoke_tool("get_state", {"entity_id": key}, ctx)
     if "error" in result:
         raise MenuError(result["error"])
     attrs = result.get("attributes", {})
     rows = []
-    text = f"{attrs.get('friendly_name') or key}\n{key} · {result.get('state', '')}"
+    state = result.get("state")
+    available = state not in (None, "unknown", "unavailable")
+    name = _name({"name": attrs.get("friendly_name"), "entity_id": key, **ctx.areas.metadata(key)})
+    if domain == "camera":
+        return _camera(dialog, ctx, key, name, state, attrs)
+    status = {"on": "Увімкнено", "off": "Вимкнено"}.get(state, state)
+    if domain == "climate":
+        status = "Режим · " + HVAC_LABELS.get(state, str(state))
+    text = f"{name}\n{key}\n{status if available else 'Недоступно'}"
     if domain == "weather":
         text += f"\n🌤 {attrs.get('temperature', '—')} {attrs.get('temperature_unit', '')}\nВологість · {attrs.get('humidity', '—')} %"
-    if domain == "light":
+    if available and domain in ("light", "switch"):
         rows.append(
-            [("💡 Увімкнути", ("write", key, "turn_on")), ("Вимкнути", ("write", key, "turn_off"))]
+            [("Увімкнути", ("write", key, "turn_on")), ("Вимкнути", ("write", key, "turn_off"))]
         )
+    if available and domain == "light" and supports_brightness(attrs):
+        value = attrs.get("brightness") if state == "on" else 0
+        if type(value) is int and 0 <= value <= 255:
+            text += f"\nЯскравість · {round(value * 100 / 255)}%"
+        rows.append([(f"{pct}%", ("write", key, "turn_on", pct)) for pct in (25, 50, 75, 100)])
     if domain == "climate":
         unit = attrs.get("temperature_unit") or ""
         text += f"\nЗараз {attrs.get('current_temperature', '—')} {unit}\nЗадано {attrs.get('temperature', '—')} {unit}"
-        choices = [(f"{v:g}°", ("write", key, "set_temperature", v)) for v in _targets(attrs)]
-        rows.extend(choices[i : i + 3] for i in range(0, len(choices), 3))
+        if available:
+            rows.extend(_climate_controls(key, attrs, state))
         rows.append([("📈 Графік", ("charts", (key,), 0))])
     rows.append([("🔄 Оновити", ("device", key)), ("◀ Назад", ("devices", domain)), HOME])
-    dialog.send(text, rows)
+    dialog.send(f"{notice}\n\n{text}" if notice else text, rows)
 
 
-def _write(dialog, ctx, key, service, temperature=None):
+def _write(dialog, ctx, key, service, value=None):
     domain = key.partition(".")[0]
     args = {"domain": domain, "service": service, "entity_id": key}
     if domain == "climate":
         _items(ctx, "climate")
-        args["data"] = {"temperature": temperature}
+    if value is not None:
+        field = {
+            "set_temperature": "temperature",
+            "set_hvac_mode": "hvac_mode",
+            "turn_on": "brightness_pct",
+        }[service]
+        args["data"] = {field: value}
     ctx.user_text = key
     result = invoke_tool("call_service", args, ctx)
-    dialog.send(result_text(result), [[("🔄 Перевірити стан", ("device", key)), HOME]])
+    notice = result_text(result)
+    if result.get("ok") and not ctx.cancel.is_set():
+        try:
+            return _device(dialog, ctx, key, notice)
+        except MenuError:
+            notice += "\nНе вдалося оновити картку."
+    dialog.send(notice, [[("🔄 Перевірити стан", ("device", key)), HOME]])
 
 
 def _charts(dialog, ctx, selected=(), page=0):
@@ -257,7 +360,7 @@ def _sensors(dialog, ctx, selected=(), page=0):
 
 
 def _report_line(item):
-    title = f"{item['name']} · {METRICS[item['metric']]}"
+    title = f"{_name(item)} · {METRICS[item['metric']]}"
     if not item["available"]:
         title += " · зараз недоступно"
     if "error" in item:
@@ -346,7 +449,13 @@ def _alerts(runtime, dialog, mode=None):
 
 def show(runtime, dialog, ctx, action: tuple):
     command, *args = action
-    domains = {"lights": "light", "climate": "climate", "weather": "weather", "cameras": "camera"}
+    domains = {
+        "lights": "light",
+        "switches": "switch",
+        "climate": "climate",
+        "weather": "weather",
+        "cameras": "camera",
+    }
     if command in domains:
         return _devices(dialog, ctx, domains[command])
     handlers = {

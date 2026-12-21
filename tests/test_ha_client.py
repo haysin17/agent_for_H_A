@@ -9,6 +9,36 @@ from ha_agent.tools import (
 )
 
 
+@pytest.mark.parametrize("key", ["sensor.room", "camera.door?token=x", "camera.a/../b"])
+def test_camera_rejects_invalid_target(make_context, key):
+    with patch.object(ha_client._http, "stream") as get, pytest.raises(ValueError):
+        ha_client.get_camera_image(make_context().settings, key)
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status,media_type,data,code",
+    [
+        (302, "image/jpeg", b"", "home_assistant_http_error"),
+        (401, "text/plain", b"", "home_assistant_auth_failed"),
+        (200, "text/html", b"login", "camera_format"),
+        (200, "image/jpeg", b"login", "camera_format"),
+        (200, "image/png", b"\x89PNG\r\n\x1a\nextra", "camera_size"),
+    ],
+)
+def test_camera_rejects_invalid_responses(make_context, status, media_type, data, code):
+    with (
+        patch.object(ha_client._http, "stream") as get,
+        patch.object(ha_client, "MAX_CAMERA_BYTES", 8),
+    ):
+        get.return_value.__enter__.return_value = httpx.Response(
+            status, headers={"Content-Type": media_type}, content=data
+        )
+        with pytest.raises(ha_client.HomeAssistantError) as error:
+            ha_client.get_camera_image(make_context().settings, "camera.door")
+    assert error.value.error_code == code
+
+
 @pytest.mark.parametrize(
     "exception_type",
     [httpx.ConnectError, httpx.ReadTimeout],

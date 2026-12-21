@@ -1,7 +1,5 @@
-import re
-
 from .. import ha_client
-from ..config import ENTITY_ID_SCHEMA, READ_DOMAINS, is_valid_entity_id
+from ..config import ENTITY_ID_SCHEMA, HVAC_MODES, READ_DOMAINS, is_valid_entity_id
 from .registry import ToolContext, tool
 
 SAFE_ATTRIBUTES = {
@@ -19,7 +17,13 @@ SAFE_ATTRIBUTES = {
         "min_temp",
         "max_temp",
     },
-    "light": {"brightness", "color_mode", "color_temp_kelvin", "rgb_color"},
+    "light": {
+        "brightness",
+        "color_mode",
+        "supported_color_modes",
+        "color_temp_kelvin",
+        "rgb_color",
+    },
     "switch": set(),
     "camera": {"supported_features"},
     "weather": {
@@ -34,34 +38,21 @@ SAFE_ATTRIBUTES = {
 }
 
 
-ROOMS = {
-    "вітальня": "вітальня вітальні вітальню зал зала залі залу livingroom",
-    "кухня": "кухня кухні кухню kitchen",
-    "спальня": "спальня спальні спальню bedroom",
-    "ванна": "ванна ванній ванної ванну bathroom",
-    "дитяча": "дитяча дитячій дитячої дитячу nursery",
-    "кабінет": "кабінет кабінеті кабінету office",
-    "коридор": "коридор коридорі коридору corridor",
-    "гараж": "гараж гаражі гаража garage",
-    "балкон": "балкон балконі балкона balcony",
-}
-ROOM_ALIASES = {alias: room for room, aliases in ROOMS.items() for alias in aliases.split()}
+def supports_brightness(attrs: dict) -> bool:
+    modes = attrs.get("supported_color_modes")
+    if modes is None:
+        if attrs.get("color_mode") is None:
+            return type(attrs.get("brightness")) is int and 0 <= attrs["brightness"] <= 255
+        modes = [attrs["color_mode"]]
+    return isinstance(modes, list) and any(
+        mode in ("brightness", "color_temp", "hs", "xy", "rgb", "rgbw", "rgbww", "white")
+        for mode in modes
+    )
 
 
-def room_names(text: str) -> set[str]:
-    words = re.sub(r"\bliving[ _-]+room\b", "livingroom", text.casefold().replace("_", " "))
-    return {ROOM_ALIASES[word] for word in re.findall(r"[^\W_]+", words) if word in ROOM_ALIASES}
-
-
-def _normalize_search(value: str) -> str:
-    value = re.sub(r"^(?:у|в|на)\s+", "", value.strip().casefold())
-    return re.sub(r"[\s_-]+", "", value)
-
-
-def _matches(needle: str, entity_id: str, name: str) -> bool:
-    if needle in ROOM_ALIASES:
-        return ROOM_ALIASES[needle] in room_names(f"{entity_id} {name}")
-    return needle in _normalize_search(entity_id) or needle in _normalize_search(name)
+def supported_hvac_modes(attrs: dict) -> list[str]:
+    modes = attrs.get("hvac_modes")
+    return [mode for mode in HVAC_MODES if mode in modes] if isinstance(modes, list) else []
 
 
 def is_temperature_state(state: dict) -> bool:
@@ -83,7 +74,7 @@ def check_ha_connection(*, context: ToolContext) -> dict:
 
 @tool(
     "list_entities",
-    "Список до 100 сутностей домену зі станом. Можна відфільтрувати за entity_id або назвою; якщо збігів немає, повертається повний список домену з search_matched=false. Відповідь містить truncated, якщо є ще результати.",
+    "Список до 100 сутностей домену зі станом. Пошук за кімнатою, entity_id або назвою. Якщо збігів немає, повертається повний список домену з search_matched=false. Відповідь містить truncated, якщо є ще результати.",
     {
         "domain": {"type": "string", "enum": sorted(READ_DOMAINS)},
         "search": {"type": "string", "maxLength": 100},
@@ -103,12 +94,11 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
     states = all_states
     metadata = {}
     if search:
-        needle = _normalize_search(search)
         states = [
             state
             for state in all_states
-            if _matches(
-                needle, state["entity_id"], str(state["attributes"].get("friendly_name") or "")
+            if context.areas.matches(
+                search, state["entity_id"], str(state["attributes"].get("friendly_name") or "")
             )
         ]
         if not states:
@@ -120,6 +110,7 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
             "entity_id": state["entity_id"],
             "state": state["state"],
             "name": state["attributes"].get("friendly_name"),
+            **context.areas.metadata(state["entity_id"]),
         }
         for state in visible_states[:100]
     ]
@@ -144,7 +135,6 @@ def list_entities(domain: str, search: str | None = None, *, context: ToolContex
     {"search": {"type": "string", "maxLength": 100}},
 )
 def list_temperature_entities(search: str | None = None, *, context: ToolContext) -> dict:
-    needle = _normalize_search(search) if search else None
     results = []
     for state in context.states():
         entity_id = state["entity_id"]
@@ -184,13 +174,16 @@ def list_temperature_entities(search: str | None = None, *, context: ToolContext
                 "entity_id": entity_id,
                 "name": name,
                 "unit": unit,
+                **context.areas.metadata(entity_id),
                 **temperature_entry,
             }
         )
 
-    if needle:
+    if search:
         matching_results = [
-            item for item in results if _matches(needle, item["entity_id"], item["name"])
+            item
+            for item in results
+            if context.areas.matches(search, item["entity_id"], item["name"])
         ]
         if matching_results:
             results = matching_results
