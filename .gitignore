@@ -12,3 +12,6 @@ __pycache__/
 *.key
 *.log
 .ha-agent/
+/.ha-agent-archive/
+telegram-[0-9]*.json
+telegram-[0-9]*.tmp

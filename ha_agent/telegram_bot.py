@@ -1,13 +1,13 @@
 import logging
+import signal
 import time
 import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 
-import requests
+import httpx
 from ollama import Client
 
 from .agent import run_agent
@@ -45,10 +45,11 @@ class TelegramBot:
         self.poll_timeout = poll_timeout
         self.offset = None
         self.pending_updates = deque()
+        self.http = httpx.Client()
 
     def _api_call(self, method, payload=None, files=None, timeout=35):
         try:
-            response = requests.post(
+            response = self.http.post(
                 f"{self.api_url}/{method}",
                 json=payload if files is None else None,
                 data=payload if files is not None else None,
@@ -57,8 +58,8 @@ class TelegramBot:
             )
             response.raise_for_status()
             result = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise RuntimeError(f"Telegram API запит {method} завершився помилкою.") from exc
+        except (httpx.HTTPError, ValueError):
+            raise RuntimeError(f"Telegram API запит {method} завершився помилкою.") from None
         if not isinstance(result, dict) or not result.get("ok"):
             raise RuntimeError(f"Telegram API відхилив запит {method}.")
         return result.get("result")
@@ -162,14 +163,16 @@ class TelegramRuntime:
             or not chat.get("id")
         ):
             return
+        cancel = (
+            not query and (message.get("text") or "").strip().split("@", 1)[0].lower() == "/cancel"
+        )
         try:
             if not self.monitor.accept(update["update_id"]):
                 return
         except OSError:
-            logger.error("Не вдалося зберегти номер Telegram-події. Команду пропущено.")
-            if (message.get("text") or "").strip().lower() == "/cancel":
-                self._dialog(chat["id"], user_id).reset_pending()
-            return
+            logger.error("Не вдалося зберегти номер Telegram-події.")
+            if not cancel:
+                return
         key = (chat["id"], user_id)
         dialog = self._dialog(*key)
         action = None
@@ -178,7 +181,7 @@ class TelegramRuntime:
             self.replies.submit(self._ack, query, action is not None)
             if not action:
                 return
-        elif (message.get("text") or "").strip().split("@", 1)[0].lower() == "/cancel":
+        elif cancel:
             dialog.reset_pending()
             for job in self.jobs[key]:
                 job.cancel()
@@ -241,14 +244,25 @@ class TelegramRuntime:
         if not text or cancel.is_set():
             return
         history = dialog.history.copy()
-        answer = run_agent(
-            text,
-            history,
-            self.client,
-            self.settings,
-            context=ctx,
-            attachment_callback=dialog.attach,
-        )
+        try:
+            answer = run_agent(
+                text,
+                history,
+                self.client,
+                self.settings,
+                context=ctx,
+                attachment_callback=dialog.attach,
+            )
+        except (httpx.TransportError, ConnectionError, TimeoutError) as exc:
+            logger.warning("Збій зв’язку з Ollama (%s).", type(exc).__name__)
+            hint = (
+                "Команду вже намагалися надіслати. Перед повтором перевір стан пристрою."
+                if ctx.attempted_writes
+                else "Перевір /status. Без Ollama доступні /temperature та інші команди /menu."
+            )
+            if not cancel.is_set():
+                self._reply(dialog, f"Немає відповіді від Ollama. {hint}")
+            return
         if not cancel.is_set():
             dialog.history = history
             dialog.send(answer)
@@ -262,6 +276,10 @@ class TelegramRuntime:
         self.replies.shutdown(cancel_futures=True)
 
 
+def _terminate(signum, frame):
+    raise SystemExit(0)
+
+
 def run_telegram_bot(settings: Settings, client: Client) -> None:
     bot = TelegramBot(
         settings.telegram_bot_token, settings.telegram_user_ids, settings.telegram_poll_timeout
@@ -269,12 +287,15 @@ def run_telegram_bot(settings: Settings, client: Client) -> None:
     bot_id = settings.telegram_bot_token.partition(":")[0]
     if not bot_id.isdigit():
         raise RuntimeError("Перевір формат TELEGRAM_BOT_TOKEN.")
-    monitor = Availability(settings, Path(".ha-agent") / f"telegram-{bot_id}.json")
+    monitor = Availability(settings, settings.state_dir / f"telegram-{bot_id}.json")
     runtime = TelegramRuntime(bot, settings, client, monitor)
     watcher = Thread(target=monitor.run, args=(bot,), name="ha-availability")
     watcher.start()
     logger.info("Telegram-бот агента запущений.")
+    previous = None
     try:
+        if current_thread() is main_thread():
+            previous = signal.signal(signal.SIGTERM, _terminate)
         while True:
             try:
                 update = bot.next_update()
@@ -284,5 +305,8 @@ def run_telegram_bot(settings: Settings, client: Client) -> None:
                 logger.warning("Помилка Telegram polling: %s", exc)
                 time.sleep(5)
     finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         runtime.close()
         watcher.join()
+        bot.http.close()

@@ -5,6 +5,16 @@ import pytest
 from ha_agent.config import Settings
 
 
+def test_telegram_state_directory(monkeypatch, tmp_path):
+    monkeypatch.delenv("HA_AGENT_STATE_DIR", raising=False)
+    assert Settings.from_env().state_dir == Settings().state_dir
+    assert str(Settings().state_dir) == ".ha-agent"
+    monkeypatch.setenv("HA_AGENT_STATE_DIR", " ")
+    assert Settings.from_env().state_dir == Settings().state_dir
+    monkeypatch.setenv("HA_AGENT_STATE_DIR", str(tmp_path))
+    assert Settings.from_env().state_dir == tmp_path
+
+
 def test_ca_certificate_path_defaults_to_configured_file(monkeypatch):
     monkeypatch.delenv("OLLAMA_CA_CERT", raising=False)
     with patch("ha_agent.config.Path.is_file", return_value=False):

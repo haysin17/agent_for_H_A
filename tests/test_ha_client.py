@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from ha_agent import ha_client
@@ -10,14 +11,14 @@ from ha_agent.tools import (
 
 @pytest.mark.parametrize(
     "exception_type",
-    [ha_client.requests.ConnectionError, ha_client.requests.Timeout],
+    [httpx.ConnectError, httpx.ReadTimeout],
 )
 def test_home_assistant_connection_errors_are_reported_to_the_model(
     make_context,
     exception_type,
 ):
     with patch.object(
-        ha_client.requests,
+        ha_client._http,
         "get",
         side_effect=exception_type("unreachable"),
     ):
@@ -34,11 +35,9 @@ def test_home_assistant_connection_errors_are_reported_to_the_model(
 def test_health_check_reports_current_home_assistant_connection(
     make_context,
 ):
-    response = ha_client.requests.Response()
-    response.status_code = 200
-    response._content = b'{"message": "API running."}'
+    response = httpx.Response(200, content=b'{"message": "API running."}')
     with patch.object(
-        ha_client.requests,
+        ha_client._http,
         "get",
         return_value=response,
     ) as get:
@@ -59,10 +58,9 @@ def test_health_check_reports_current_home_assistant_connection(
 def test_home_assistant_gateway_errors_are_reported_as_unavailable(
     make_context,
 ):
-    response = ha_client.requests.Response()
-    response.status_code = 503
+    response = httpx.Response(503)
     with patch.object(
-        ha_client.requests,
+        ha_client._http,
         "get",
         return_value=response,
     ):
@@ -88,11 +86,11 @@ def test_home_assistant_http_errors_are_structured_without_internal_url(
     status_code,
     error_code,
 ):
-    response = ha_client.requests.Response()
-    response.status_code = status_code
-    response.url = "http://ha.internal/api/states/sensor.room"
+    response = httpx.Response(
+        status_code, request=httpx.Request("GET", "http://ha.internal/api/states/sensor.room")
+    )
     with patch.object(
-        ha_client.requests,
+        ha_client._http,
         "get",
         return_value=response,
     ):
@@ -108,9 +106,7 @@ def test_home_assistant_http_errors_are_structured_without_internal_url(
 
 @pytest.mark.parametrize("content", [b"<html>Login</html>", b'{"error":"bad gateway"}', b"null"])
 def test_health_check_rejects_proxy_page(make_context, content):
-    response = ha_client.requests.Response()
-    response.status_code = 200
-    response._content = content
-    with patch.object(ha_client.requests, "get", return_value=response):
+    response = httpx.Response(200, content=content)
+    with patch.object(ha_client._http, "get", return_value=response):
         result = invoke_tool("check_ha_connection", {}, make_context())
     assert result["error_code"] == "home_assistant_unavailable"

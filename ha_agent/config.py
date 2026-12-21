@@ -46,6 +46,7 @@ class Settings:
     max_tool_calls: int = 12
     max_history_turns: int = 20
     max_tool_output_chars: int = 3500
+    state_dir: Path = Path(".ha-agent")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +64,7 @@ class Settings:
             voice_model=os.getenv("WHISPER_MODEL", "").strip(),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_allowed_user_ids=os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip(),
+            state_dir=Path(os.getenv("HA_AGENT_STATE_DIR", "").strip() or ".ha-agent"),
         )
 
     @property

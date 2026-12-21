@@ -95,6 +95,37 @@ def test_temperature_weighted_by_state_duration(report):
     assert row["previous"] == 18 and row["delta"] == 3
 
 
+def test_missing_state_only_skips_one_sensor(make_context):
+    context = make_context()
+    record = {"state": "42", "last_updated": "2000-01-01T00:00:00Z"}
+    with (
+        patch.object(ha_client, "get_states", return_value=[TEMP, BATH]),
+        patch.object(context, "read_state", side_effect=[None, BATH]),
+        patch.object(ha_client, "get_history", return_value=[[record]]) as history,
+    ):
+        missing, other = invoke_tool("home_report", {}, context)["entities"]
+    history.assert_called_once()
+    assert "error" in missing and other["value"] == 42
+
+
+def test_week_coverage_distinguishes_roundoff_from_one_microsecond_gap(monkeypatch):
+    # Python 3.11 adds floats sequentially.
+    def sequential_sum(values):
+        result = 0
+        for value in values:
+            result += value
+        return result
+
+    monkeypatch.setattr(analytics, "sum", sequential_sum, raising=False)
+    start = NOW - timedelta(days=7)
+    step = timedelta(seconds=1, microseconds=8)
+    timeline = [(start, (20, {}))] + [(NOW - i * step, (21, {})) for i in range(12000, 0, -1)]
+    item = {"metric": "temperature", "entity_id": "sensor.room"}
+    assert analytics._summary(timeline, start, NOW, item)["coverage_pct"] == 100
+    timeline[0] = (start + timedelta(microseconds=1), (20, {}))
+    assert analytics._summary(timeline, start, NOW, item)["coverage_pct"] == 99
+
+
 @pytest.mark.parametrize("bad", ["NaN", "unavailable", "unknown", 101, -5, "inf", "bad"])
 def test_bathroom_humidity_does_not_fill_invalid_intervals(report, bad):
     row = report([BATH], [sample(-48, 40), sample(-18, bad), sample(-6, 80)])["entities"][0]

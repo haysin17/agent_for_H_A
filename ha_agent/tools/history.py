@@ -42,7 +42,7 @@ def _points(records, field, start, end):
     return points
 
 
-def _series(key, context, start, end):
+def _device(key, context):
     domain = key.partition(".")[0]
     if not is_valid_entity_id(key) or domain not in ("sensor", "climate"):
         raise ValueError("Вибери температурний датчик або термостат.")
@@ -52,21 +52,36 @@ def _series(key, context, start, end):
     attrs = state.get("attributes") or {}
     if domain == "sensor" and not is_temperature_state(state):
         raise ValueError("Датчик не вимірює температуру.")
-    history = ha_client.get_history(context.settings, key, start, end)
-    if not isinstance(history, list) or not history or not isinstance(history[0], list):
+    unit = attrs.get("temperature_unit" if domain == "climate" else "unit_of_measurement")
+    return {"name": attrs.get("friendly_name") or key, "unit": unit or "одиницю не вказано"}
+
+
+def _history_by_id(history, keys):
+    if not isinstance(history, list):
         raise ValueError("Home Assistant не повернув історію.")
-    climate = domain == "climate"
-    points = _points(history[0], "current_temperature" if climate else None, start, end)
-    target = _points(history[0], "temperature", start, end) if climate else []
-    unit = (
-        attrs.get("temperature_unit" if climate else "unit_of_measurement") or "одиницю не вказано"
-    )
+    groups = {}
+    for records in history:
+        if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+            continue
+        key = records[0].get("entity_id", keys[0] if len(keys) == 1 else None)
+        if key not in keys:
+            continue
+        if key in groups or any(
+            not isinstance(row, dict) or row.get("entity_id", key) != key for row in records
+        ):
+            raise ValueError(f"Некоректна історія для {key}.")
+        groups[key] = records
+    return groups
+
+
+def _series(key, records, start, end):
+    climate = key.startswith("climate.")
+    points = _points(records, "current_temperature" if climate else None, start, end)
+    target = _points(records, "temperature", start, end) if climate else []
     values = [v for _, v in points if isfinite(v)]
     if not values:
         raise ValueError(f"Немає вимірювань для {key}.")
     return {
-        "name": attrs.get("friendly_name") or key,
-        "unit": unit,
         "actual": points,
         "target": target,
         "points": len(values),
@@ -120,11 +135,17 @@ def chart(keys: list[str], hours: int, context: ToolContext) -> dict:
     end = datetime.now(UTC)
     start = end - timedelta(hours=hours)
     try:
-        series = [_series(key, context, start, end) for key in keys]
+        devices = [_device(key, context) for key in keys]
+        if len({device["unit"] for device in devices}) > 1:
+            return {"error": "Для порівняння вибери однакові одиниці вимірювання."}
+        history = ha_client.get_history(context.settings, ",".join(keys), start, end)
+        groups = _history_by_id(history, keys)
+        series = [
+            {**device, **_series(key, groups.get(key, []), start, end)}
+            for key, device in zip(keys, devices, strict=True)
+        ]
     except ValueError as exc:
         return {"error": str(exc)}
-    if len({item["unit"] for item in series}) > 1:
-        return {"error": "Для порівняння вибери однакові одиниці вимірювання."}
     with _render_lock:
         png = _render(series, start, end, ZoneInfo(context.settings.home_timezone))
     caption = "\n".join(

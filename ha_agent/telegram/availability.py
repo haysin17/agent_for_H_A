@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from threading import Event, Lock
 from zoneinfo import ZoneInfo
@@ -14,6 +15,39 @@ from ..config import Settings
 logger = logging.getLogger(__name__)
 
 
+def _valid_timestamp(value):
+    return type(value) in (int, float) and isfinite(value) and value >= 0
+
+
+def _load_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.setdefault("users", {}), dict):
+            raise ValueError
+        if ("last" in data or "at" in data) and (
+            type(data.get("last")) is not int
+            or data["last"] < 0
+            or not _valid_timestamp(data.get("at"))
+        ):
+            raise ValueError
+        for user, entry in data["users"].items():
+            if (
+                str(int(user)) != user
+                or not isinstance(entry, dict)
+                or entry.get("mode") not in ("on", "quiet")
+                or (entry.get("since") is not None and not _valid_timestamp(entry["since"]))
+            ):
+                raise ValueError
+        return data
+    except FileNotFoundError:
+        return {"users": {}}
+    except (ValueError, OverflowError):
+        raise RuntimeError(
+            f"Пошкоджено файл стану Telegram {path}. Відновіть його з резервної копії "
+            "з актуальним номером останньої події перед запуском."
+        ) from None
+
+
 class Availability:
     def __init__(self, settings: Settings, path: Path):
         self.settings = settings
@@ -21,8 +55,8 @@ class Availability:
         self.lock = Lock()
         self.stop = Event()
         self.failures = 0
-        self.data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        self.users = self.data.setdefault("users", {})
+        self.data = _load_state(path)
+        self.users = self.data["users"]
         self.zone = ZoneInfo(settings.home_timezone)
 
     def _save(self, data):

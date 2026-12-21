@@ -7,7 +7,7 @@ from io import BytesIO
 from threading import Lock
 from time import monotonic, perf_counter
 
-import requests
+import httpx
 
 from .. import ha_client
 from ..config import CONTROL_DOMAINS, Settings
@@ -80,19 +80,19 @@ def _download(bot, voice: dict) -> BytesIO:
         raise VoiceError("Неприпустимий файл голосового повідомлення.")
     audio = BytesIO()
     try:
-        with requests.get(
+        with bot.http.stream(
+            "GET",
             f"https://api.telegram.org/file/bot{bot.token}/{path}",
-            stream=True,
-            timeout=(5, 20),
-            allow_redirects=False,
+            timeout=httpx.Timeout(20, connect=5),
+            follow_redirects=False,
         ) as response:
             if response.status_code != 200:
                 raise VoiceError("Telegram не повернув аудіо.")
-            for chunk in response.iter_content(65536):
+            for chunk in response.iter_bytes(65536):
                 if audio.tell() + len(chunk) > MAX_BYTES:
                     raise VoiceError("Завелике аудіо. Максимум 5 МіБ.")
                 audio.write(chunk)
-    except requests.RequestException:
+    except httpx.RequestError:
         raise VoiceError("Не вдалося отримати аудіо з Telegram.") from None
     audio.seek(0)
     return audio

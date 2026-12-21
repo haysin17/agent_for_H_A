@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from ha_agent import ha_client
@@ -59,14 +60,12 @@ def test_confirm_brightness(pct, state, brightness, expected):
     assert result["confirmed"] is expected
 
 
-@pytest.mark.parametrize(
-    "error", [ha_client.requests.Timeout(), ha_client.requests.ConnectionError()]
-)
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("timeout"), httpx.ConnectError("offline")])
 def test_uncertain_toggle_cannot_be_replayed(error):
     context = ToolContext(Settings())
     with (
         patch.object(ha_client, "get_state", return_value={"state": "off", "attributes": {}}),
-        patch.object(ha_client.requests, "post", side_effect=error) as post,
+        patch.object(ha_client._http, "post", side_effect=error) as post,
     ):
         first = invoke_tool("call_service", TOGGLE, context)
         second = invoke_tool("call_service", TOGGLE, context)
@@ -180,7 +179,7 @@ def test_timeout_stops_agent_before_next_write():
     client.chat.side_effect = [chat(("call_service", TOGGLE), ("call_service", TOGGLE)), chat()]
     with (
         patch.object(ha_client, "get_state", return_value={"state": "on"}),
-        patch.object(ha_client.requests, "post", side_effect=ha_client.requests.Timeout()) as post,
+        patch.object(ha_client._http, "post", side_effect=httpx.ReadTimeout("timeout")) as post,
     ):
         answer = run_agent("toggle light.room", [], client, Settings())
     assert "невідомий" in answer

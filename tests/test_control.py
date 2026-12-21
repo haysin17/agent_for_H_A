@@ -13,7 +13,7 @@ def test_service_data_cannot_override_target_entity(
 ):
     with (
         patch.object(ha_client, "get_state") as get,
-        patch.object(ha_client.requests, "post") as post,
+        patch.object(ha_client._http, "post") as post,
     ):
         result = invoke_tool(
             "call_service",
@@ -75,7 +75,7 @@ def test_negative_brightness_is_rejected(
 ):
     with (
         patch.object(ha_client, "get_state") as get,
-        patch.object(ha_client.requests, "post") as post,
+        patch.object(ha_client._http, "post") as post,
     ):
         result = invoke_tool(
             "call_service",

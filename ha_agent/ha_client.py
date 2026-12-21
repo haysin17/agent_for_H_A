@@ -1,9 +1,13 @@
+import atexit
 from datetime import datetime
 from urllib.parse import quote
 
-import requests
+import httpx
 
 from .config import Settings
+
+_http = httpx.Client()
+atexit.register(_http.close)
 
 
 class HomeAssistantError(RuntimeError):
@@ -28,12 +32,12 @@ def _headers(settings: Settings):
 def _request(request_function, *args, **kwargs):
     try:
         return request_function(*args, **kwargs)
-    except requests.RequestException as exc:
+    except httpx.RequestError as exc:
         raise HomeAssistantUnavailable("Немає зв'язку з Home Assistant.") from exc
 
 
 def _raise_for_status(response):
-    if response.ok:
+    if response.is_success:
         return
 
     status_code = response.status_code
@@ -63,7 +67,7 @@ def _raise_for_status(response):
 
 def get_states(settings: Settings) -> list[dict]:
     response = _request(
-        requests.get,
+        _http.get,
         f"{settings.ha_url}/api/states",
         headers=_headers(settings),
         timeout=settings.ha_timeout,
@@ -74,7 +78,7 @@ def get_states(settings: Settings) -> list[dict]:
 
 def check_api_connection(settings: Settings) -> None:
     response = _request(
-        requests.get,
+        _http.get,
         f"{settings.ha_url}/api/",
         headers=_headers(settings),
         timeout=settings.ha_timeout,
@@ -94,7 +98,7 @@ def check_api_connection(settings: Settings) -> None:
 
 def get_state(settings: Settings, entity_id: str) -> dict | None:
     response = _request(
-        requests.get,
+        _http.get,
         f"{settings.ha_url}/api/states/{quote(entity_id, safe='')}",
         headers=_headers(settings),
         timeout=settings.ha_timeout,
@@ -109,7 +113,7 @@ def get_history(
     settings: Settings, entity_id: str, start: datetime, end: datetime
 ) -> list[list[dict]]:
     response = _request(
-        requests.get,
+        _http.get,
         f"{settings.ha_url}/api/history/period/{quote(start.isoformat(), safe='')}",
         headers=_headers(settings),
         params={
@@ -132,7 +136,7 @@ def call_service(
 ) -> list[dict] | dict | None:
     params = {"return_response": ""} if return_response else None
     response = _request(
-        requests.post,
+        _http.post,
         f"{settings.ha_url}/api/services/{quote(domain, safe='')}/{quote(service, safe='')}",
         headers=_headers(settings),
         json=data,

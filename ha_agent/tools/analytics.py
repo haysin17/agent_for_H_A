@@ -184,6 +184,7 @@ def _summary(timeline, start, end, item):
     metric = item["metric"]
     points = _window(timeline, start, end)
     spans = []
+    known = timedelta()
     events = 0
     for (t, (value, attrs)), (until, (following, _)) in zip(
         points, [*points[1:], (end, (None, {}))], strict=True
@@ -191,10 +192,10 @@ def _summary(timeline, start, end, item):
         if value == 0 and following == 1 and until < end:
             events += 1
         if value is not None and until > t:
-            spans.append((value, attrs, (until - t).total_seconds()))
-    known = round(sum(s for _, _, s in spans), 6)
-    duration = (end - start).total_seconds()
-    result = {"value": None, "coverage_pct": int(100 * known / duration)}
+            span = until - t
+            known += span
+            spans.append((value, attrs, span.total_seconds()))
+    result = {"value": None, "coverage_pct": 100 * known // (end - start)}
     if any(v is None and t < end for t, (v, _) in points[1:]):
         result["invalid_or_unavailable"] = True
     if not spans:
@@ -204,12 +205,17 @@ def _summary(timeline, start, end, item):
     elif metric in ("energy", "net_energy"):
         result.update(_energy(points, metric))
     else:
-        result.update(_gauge(spans, known, item["entity_id"].startswith("climate.")))
+        result.update(
+            _gauge(spans, known.total_seconds(), item["entity_id"].startswith("climate."))
+        )
     return result
 
 
 def _compare(context, item, bounds):
     key = item["entity_id"]
+    state = context.read_state(key)
+    if state is None:
+        return {"error": "Сутність не знайдено"}
     before, start, end = bounds
     history = ha_client.get_history(context.settings, key, before, end)
     if (
@@ -219,7 +225,7 @@ def _compare(context, item, bounds):
         or not history[0]
     ):
         return {"error": "Історія відсутня"}
-    timeline = _timeline(history[0], item, context.read_state(key))
+    timeline = _timeline(history[0], item, state)
     if not timeline:
         return {"error": "Немає записів із коректним часом"}
     current = _summary(timeline, start, end, item)

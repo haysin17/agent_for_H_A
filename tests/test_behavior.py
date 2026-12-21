@@ -81,6 +81,10 @@ def test_room_scenarios(case, calls):
         ("Увімкни світло у спальні", "light.bed_left,light.bed_right"),
         ("Увімкни світло в гаражі", "light.kitchen"),
         ("Увімкни light.bed_left", "light.bed_right"),
+        ("Увімкни Спальня, ліве світло", "light.bed_right"),
+        ("Увімкни Спальня, ліве світло на кухні", "light.bed_left"),
+        ("Увімкни Спальня, ліве світло на кухні", "light.kitchen"),
+        ("Увімкни Спальня, ліве світло light.bed_right", "light.bed_left"),
     ],
 )
 def test_wrong_or_ambiguous_target_never_written(query, key):
@@ -161,19 +165,26 @@ def test_model_loop_stops_at_step_limit():
     assert read.call_count == client.chat.call_count == 3
 
 
-def test_exact_id_resolves_ambiguous_room():
+@pytest.mark.parametrize(
+    "query,key",
+    [
+        ("Увімкни у спальні light.bed_right", "light.bed_right"),
+        ("Увімкни Спальня, ліве світло", "light.bed_left"),
+    ],
+)
+def test_exact_id_or_name_resolves_ambiguous_room(query, key):
     client = Mock()
-    client.chat.side_effect = [reply(write("light.bed_right")), reply()]
+    client.chat.side_effect = [reply(write(key)), reply()]
+    states = home()
     with (
-        patch.object(ha_client, "get_state", return_value=home()["light.bed_right"]),
+        patch.object(ha_client, "get_states", return_value=list(states.values())),
+        patch.object(ha_client, "get_state", return_value=states[key]),
         patch.object(
-            ha_client,
-            "call_service",
-            return_value=[{"entity_id": "light.bed_right", "state": "on"}],
+            ha_client, "call_service", return_value=[{"entity_id": key, "state": "on"}]
         ) as post,
     ):
-        run_agent("Увімкни у спальні light.bed_right", [], client, Settings())
-    post.assert_called_once_with(Settings(), "light", "turn_on", {"entity_id": "light.bed_right"})
+        run_agent(query, [], client, Settings())
+    post.assert_called_once_with(Settings(), "light", "turn_on", {"entity_id": key})
 
 
 def test_individual_read_cache_is_cleared_even_on_write_timeout(make_context):

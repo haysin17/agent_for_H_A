@@ -2,6 +2,8 @@ import math
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from ha_agent import ha_client
 from ha_agent.tools import history as history_tools
 from ha_agent.tools import invoke_tool
@@ -83,10 +85,32 @@ def test_comparison_rejects_mixed_units(make_context):
     states = [{"attributes": {"unit_of_measurement": unit}} for unit in ("°C", "°F")]
     with (
         patch.object(ha_client, "get_state", side_effect=states),
-        patch.object(
-            ha_client,
-            "get_history",
-            return_value=[[{"state": "20", "last_updated": "2026-01-01T00:00:00Z"}]],
-        ),
+        patch.object(ha_client, "get_history") as history,
     ):
-        assert "error" in history_tools.chart(["sensor.a", "sensor.b"], 6, make_context())
+        assert (
+            "однакові" in history_tools.chart(["sensor.a", "sensor.b"], 6, make_context())["error"]
+        )
+    history.assert_not_called()
+
+
+@pytest.mark.parametrize("third", ["sensor.c", "sensor.other", None])
+def test_chart_maps_history_by_id_and_rejects_missing_series(make_context, third):
+    keys = ["sensor.a", "sensor.b", "sensor.c"]
+    state = {"attributes": {"unit_of_measurement": "°C"}}
+    groups = [
+        [{"entity_id": key, "state": str(temp), "last_updated": "2026-01-01T00:00:00Z"}]
+        for key, temp in [(third, 23), ("sensor.b", 22), ("sensor.a", 21)]
+    ]
+    with (
+        patch.object(ha_client, "get_state", return_value=state),
+        patch.object(ha_client, "get_history", return_value=groups) as history,
+        patch.object(history_tools, "_render", return_value=b"png") as render,
+    ):
+        result = history_tools.chart(keys, 24, make_context())
+    history.assert_called_once()
+    assert history.call_args.args[1] == ",".join(keys)
+    if third == "sensor.c":
+        assert [row["average"] for row in render.call_args.args[0]] == [21, 22, 23]
+    else:
+        assert "error" in result
+        render.assert_not_called()

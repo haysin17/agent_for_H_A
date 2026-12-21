@@ -6,6 +6,7 @@ from collections.abc import Callable
 from threading import BoundedSemaphore
 from time import perf_counter
 
+import httpx
 import ollama
 
 from .config import Settings
@@ -24,7 +25,7 @@ def build_client(settings: Settings) -> ollama.Client:
         host=settings.ollama_host,
         headers={"Authorization": f"Bearer {settings.ollama_key}"},
         verify=verify,
-        timeout=settings.ollama_timeout,
+        timeout=httpx.Timeout(settings.ollama_timeout, connect=min(5, settings.ollama_timeout)),
     )
 
 

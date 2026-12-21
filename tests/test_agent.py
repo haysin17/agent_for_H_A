@@ -3,6 +3,7 @@ import ssl
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from ha_agent import agent, ha_client
@@ -24,6 +25,9 @@ def test_build_client_uses_an_ssl_context_for_verification():
 
     assert result == "client"
     assert isinstance(client.call_args.kwargs["verify"], ssl.SSLContext)
+    timeout = client.call_args.kwargs["timeout"]
+    assert timeout.connect == 5
+    assert timeout.read == 120
 
 
 def test_oversized_entity_output_is_trimmed_to_valid_json():
@@ -149,9 +153,9 @@ def test_agent_returns_model_response_after_home_assistant_disconnect():
             return responses.pop(0)
 
     with patch.object(
-        ha_client.requests,
+        ha_client._http,
         "get",
-        side_effect=ha_client.requests.ConnectionError("unreachable"),
+        side_effect=httpx.ConnectError("unreachable"),
     ):
         answer = run_agent(
             "Яка температура?",

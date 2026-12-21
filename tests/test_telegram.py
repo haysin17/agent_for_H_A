@@ -1,3 +1,4 @@
+import signal
 import wave
 from io import BytesIO
 from threading import Event
@@ -5,6 +6,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from benchmarks.compare import home
@@ -28,6 +30,7 @@ def runtime(tmp_path):
         yield instance
     finally:
         instance.close()
+        bot.http.close()
 
 
 def message(i, text, user=42):
@@ -86,10 +89,134 @@ def test_allowlist_private_chats_and_persistent_dedup(runtime):
     assert not Availability(runtime.settings, runtime.monitor.path).accept(3)
 
 
+def test_ollama_timeout_explains_offline_commands_and_keeps_queue_running(runtime, caplog):
+    runtime.client.chat.side_effect = httpx.ConnectTimeout("private-url")
+    with (
+        patch.object(ha_client, "get_states", return_value=list(home().values())),
+        patch.object(ha_client, "call_service") as post,
+    ):
+        runtime.dispatch(message(1, "Яка температура в будинку?"))
+        runtime.dispatch(message(2, "/temperature"))
+        drain(runtime)
+    failure, readings = runtime.bot.send_message.call_args_list
+    assert "Ollama" in failure.args[1] and "/temperature" in failure.args[1]
+    assert "21.5" in readings.args[1]
+    assert "private-url" not in caplog.text + failure.args[1]
+    assert "Traceback" not in caplog.text
+    runtime.client.chat.assert_called_once()
+    post.assert_not_called()
+
+
+def test_ollama_timeout_after_write_warns_without_retry(runtime):
+    args = {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen"}
+    call = SimpleNamespace(function=SimpleNamespace(name="call_service", arguments=args))
+    runtime.client.chat.side_effect = [
+        SimpleNamespace(message=SimpleNamespace(tool_calls=[call])),
+        httpx.ReadTimeout("timeout"),
+    ]
+    with (
+        patch.object(ha_client, "get_state", return_value=home()["light.kitchen"]),
+        patch.object(
+            ha_client, "call_service", return_value=[{"entity_id": "light.kitchen", "state": "on"}]
+        ) as post,
+    ):
+        runtime.dispatch(message(1, "Увімкни light.kitchen"))
+        drain(runtime)
+    post.assert_called_once()
+    assert runtime.client.chat.call_count == 2
+    answer = runtime.bot.send_message.call_args.args[1]
+    assert "Ollama" in answer and "перевір стан" in answer
+
+
+def test_bot_keeps_subscriptions_and_cursor_across_working_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "state"
+    monkeypatch.setenv("HA_AGENT_STATE_DIR", str(folder))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:dummy")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "42")
+    settings = Settings.from_env()
+    path = folder / "telegram-1.json"
+    monitor = Availability(settings, path)
+    monitor.subscribe(42, "quiet")
+    assert monitor.accept(12)
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch.object(Availability, "run"),
+        patch.object(
+            TelegramBot,
+            "next_update",
+            side_effect=[message(12, "/menu"), message(13, "/cancel"), SystemExit(0)],
+        ),
+        patch.object(TelegramBot, "_api_call"),
+        patch.object(telegram_bot.menu, "show") as show,
+        pytest.raises(SystemExit),
+    ):
+        telegram_bot.run_telegram_bot(settings, Mock())
+    show.assert_not_called()
+    restored = Availability(settings, path)
+    assert restored.mode(42) == "quiet"
+    assert not restored.accept(13)
+    assert not (tmp_path / ".ha-agent").exists()
+
+
 def test_cursor_save_error_does_not_allow_commands(runtime):
     with patch.object(runtime.monitor, "_save", side_effect=OSError()):
         runtime.dispatch(message(1, "/menu"))
     assert not runtime.chats and runtime.monitor.accept(1)
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/cancel@MyBot"])
+def test_cancel_still_clears_queue_on_save_error(runtime, command):
+    dialog = runtime._dialog(42, 42)
+    pending = dialog.cancel
+    job = Mock()
+    runtime.jobs[42, 42].append(job)
+    with patch.object(runtime.monitor, "_save", side_effect=OSError()):
+        runtime.dispatch(message(1, command))
+    assert pending.is_set()
+    job.cancel.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{",
+        b"\xff",
+        b"[]",
+        b'{"users":[]}',
+        b'{"last":"bad"}',
+        b'{"last":5}',
+        b'{"users":{"42":{"mode":"quiet","since":"bad"}}}',
+    ],
+)
+def test_corrupt_state_stops_startup_without_overwriting_file(tmp_path, raw):
+    path = tmp_path / "state.json"
+    path.write_bytes(raw)
+    with pytest.raises(RuntimeError, match="state.json.*резервної копії"):
+        Availability(Settings(), path)
+    assert path.read_bytes() == raw
+
+
+def test_sigterm_stops_polling_and_restores_handler(runtime):
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def terminate():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert handler is not previous
+        handler(signal.SIGTERM, None)
+        pytest.fail("polling continued")
+
+    with (
+        patch.object(telegram_bot, "Availability", return_value=runtime.monitor),
+        patch.object(telegram_bot, "TelegramRuntime", return_value=runtime),
+        patch.object(telegram_bot, "Thread") as watcher,
+        patch.object(TelegramBot, "next_update", side_effect=terminate),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        telegram_bot.run_telegram_bot(runtime.settings, Mock())
+    assert stopped.value.code == 0
+    assert runtime.monitor.stop.is_set()
+    watcher.return_value.join.assert_called_once()
+    assert signal.getsignal(signal.SIGTERM) == previous
 
 
 def test_updates_do_not_block_other_chats_and_cancel_clears_backlog(runtime):
@@ -411,10 +538,10 @@ def test_voice_disabled_and_size_limits(runtime):
             voice.transcribe(runtime.bot, note, Settings(voice_model=model))
     runtime.bot._api_call.assert_not_called()
     runtime.bot._api_call.return_value = {"file_path": "voice/file_1.oga"}
-    with patch.object(voice.requests, "get") as get, patch.object(voice, "_model") as model:
+    with patch.object(runtime.bot.http, "stream") as get, patch.object(voice, "_model") as model:
         response = get.return_value.__enter__.return_value
         response.status_code = 200
-        response.iter_content.return_value = [b"123", b"456"]
+        response.iter_bytes.return_value = [b"123", b"456"]
         with patch.object(voice, "MAX_BYTES", 5), pytest.raises(voice.VoiceError):
             voice.transcribe(runtime.bot, NOTE, Settings(voice_model="local"))
         model.assert_not_called()
@@ -528,8 +655,8 @@ def test_comparison_from_menu_sent_as_photo(runtime):
     states = home()
     keys = ("sensor.living_room", "sensor.kitchen")
 
-    def fake_history(_, key, start, end):
-        return [[dict(states[key], last_updated=start.isoformat())]]
+    def fake_history(_, ids, start, end):
+        return [[dict(states[key], last_updated=start.isoformat())] for key in reversed(keys)]
 
     with (
         patch.object(ha_client, "get_states", return_value=list(states.values())),
@@ -544,10 +671,10 @@ def test_comparison_from_menu_sent_as_photo(runtime):
         drain(runtime)
         choose(runtime, 4, ("plot", keys, 168))
         drain(runtime)
-        assert history.call_count == 2
-        first, second = history.call_args_list
-        assert first.args[2:] == second.args[2:]
-        assert (first.args[3] - first.args[2]).days == 7
+        history.assert_called_once()
+        _, ids, start, end = history.call_args.args
+        assert ids == ",".join(keys)
+        assert (end - start).days == 7
         (photo,) = [c for c in runtime.bot._api_call.call_args_list if c.args[0] == "sendPhoto"]
         assert photo.kwargs["files"]["photo"][2] == "image/png"
         assert "кухні" in photo.args[1]["caption"] and "вітальні" in photo.args[1]["caption"]

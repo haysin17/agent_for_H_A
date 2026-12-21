@@ -70,7 +70,11 @@ def _check_target(domain: str, entity_id: str, context: ToolContext) -> dict | N
     matches = [
         key for key, locations in candidates.items() if not rooms or target_rooms & locations
     ]
-    if not explicit and (matches == [entity_id] if rooms else named == {entity_id}):
+    if named:
+        resolved = named == {entity_id} and target_rooms == rooms
+    else:
+        resolved = bool(rooms) and matches == [entity_id]
+    if not explicit and resolved:
         return None
     choices = ", ".join((matches or list(candidates))[:6])
     return {
