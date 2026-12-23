@@ -2,14 +2,14 @@ from datetime import datetime
 from math import isfinite
 from time import monotonic
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 from httpx import TransportError
 from ollama import RequestError, ResponseError
 
 from .. import ha_client
-from ..tools import Attachment, invoke_tool
+from ..tools import invoke_tool
 from ..tools.analytics import MAX_SENSORS
+from ..tools.camera import camera_available, camera_photo
 from ..tools.entities import supported_hvac_modes, supports_brightness
 from ..tools.history import chart
 from .dialog import HVAC_LABELS, result_text
@@ -212,7 +212,7 @@ def _camera(dialog, ctx, key, name, state, attrs):
         [("🔄 Новий кадр", ("device", key))],
         [("◀ Камери", ("devices", "camera")), HOME],
     ]
-    if state in (None, "unavailable", "unknown", "off"):
+    if not camera_available(state):
         return dialog.send(f"📷 {name}\nКамера вимкнена або недоступна.", rows)
     caption = f"📷 {name}\n{key}"
     features = attrs.get("supported_features")
@@ -223,14 +223,9 @@ def _camera(dialog, ctx, key, name, state, attrs):
         else:
             caption += "\nДля ефіру вкажи адресу панелі HA в HA_DASHBOARD_URL."
     try:
-        media_type, image = ha_client.get_camera_image(ctx.settings, key)
+        photo = camera_photo(ctx.settings, key, caption)
     except ha_client.HomeAssistantError as exc:
         return dialog.send(f"{caption}\nЗнімок недоступний. {exc}", rows)
-    extension = "jpg" if media_type == "image/jpeg" else "png"
-    now = datetime.now(ZoneInfo(ctx.settings.home_timezone))
-    photo = Attachment(
-        f"{key}.{extension}", media_type, image, f"{caption}\nОтримано о {now:%H:%M:%S}"
-    )
     try:
         return dialog.send(photo, rows)
     except RuntimeError:

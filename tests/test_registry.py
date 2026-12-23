@@ -18,6 +18,7 @@ def test_schemas_and_implementations_are_registered_together():
         == set(REGISTRY)
         == {
             "get_state",
+            "send_camera_snapshots",
             "home_report",
             "list_analytics_sensors",
             "list_entities",

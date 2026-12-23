@@ -17,6 +17,7 @@ class Attachment:
     media_type: str
     content: bytes
     caption: str = ""
+    protect_content: bool = False
 
 
 @dataclass
@@ -32,6 +33,8 @@ class ToolContext:
     confirm_all: bool = False
     read_only: bool = False
     result_callback: Callable[[dict], None] | None = None
+    attachment_callback: Callable[[Attachment], object] | None = None
+    attempted_snapshots: set[str] = field(default_factory=set)
     _states: list[dict] | None = field(default=None, repr=False)
     _by_id: dict[str, dict] = field(default_factory=dict, repr=False)
 

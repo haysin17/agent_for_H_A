@@ -105,7 +105,7 @@ def _stop_reason(result: dict) -> str | None:
     return None
 
 
-def _run_tools(calls, messages: list, context: ToolContext, attachment_callback) -> str | None:
+def _run_tools(calls, messages: list, context: ToolContext) -> str | None:
     pending_ids = None
     calls = list(calls)
     context.read_only |= any(call.function.name in REPORT_TOOLS for call in calls)
@@ -117,7 +117,7 @@ def _run_tools(calls, messages: list, context: ToolContext, attachment_callback)
         arguments = dict(call.function.arguments)
         try:
             output = invoke_tool(name, arguments, context)
-            output = deliver_attachment(output, attachment_callback)
+            output = deliver_attachment(output, context.attachment_callback)
             content = _serialize_tool_output(output, context.settings.max_tool_output_chars)
         except Exception as exc:  # noqa: BLE001 - isolate tools and keep exception details out of the model
             logger.error("Помилка інструмента (%s)", type(exc).__name__)
@@ -167,6 +167,7 @@ def run_agent(
     turn_messages = [*history, user_message]
     context = context or ToolContext(settings, confirmation_callback)
     context.user_text = user_text
+    context.attachment_callback = attachment_callback
     context.read_only |= bool(
         re.search(r"\b(?:звіт|аналітик|статистик|проаналіз|порівн)", user_text.casefold())
     )
@@ -196,7 +197,7 @@ def run_agent(
                 else message.content or ""
             )
             break
-        answer = _run_tools(message.tool_calls, turn_messages, context, attachment_callback)
+        answer = _run_tools(message.tool_calls, turn_messages, context)
         if context.cancel.is_set():
             return "Запит скасовано."
         if answer is not None:

@@ -92,6 +92,7 @@ class TelegramBot:
         payload = {"chat_id": chat_id, "caption": attachment.caption}
         if reply_markup:
             payload["reply_markup"] = json.dumps(reply_markup)
+        if attachment.protect_content:
             payload["protect_content"] = "true"
         with BytesIO(attachment.content) as file:
             return self._api_call(

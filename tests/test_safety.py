@@ -30,6 +30,84 @@ def chat(*calls):
     return SimpleNamespace(message=SimpleNamespace(tool_calls=tools, content="done"))
 
 
+def test_three_working_camera_photos_reach_chat_only():
+    keys = ["camera.entrance", "camera.garden", "camera.garage"]
+    states = [
+        {"entity_id": key, "state": state, "attributes": {"friendly_name": key}}
+        for key, state in zip(keys, ["idle", "recording", "streaming"], strict=True)
+    ]
+    states.append({"entity_id": "camera.d04", "state": "off", "attributes": {}})
+    client = Mock()
+    client.chat.side_effect = [
+        chat(("list_entities", {"domain": "camera"})),
+        chat(("send_camera_snapshots", {"entity_ids": keys})),
+        chat(),
+    ]
+    delivered = []
+    with (
+        patch.object(ha_client, "get_states", return_value=states),
+        patch.object(
+            ha_client, "get_camera_image", return_value=("image/jpeg", b"private-image")
+        ) as get,
+    ):
+        run_agent(
+            "покажи фото з трьох працюючих камер",
+            [],
+            client,
+            Settings(),
+            attachment_callback=delivered.append,
+        )
+    assert [c.args[1] for c in get.call_args_list] == keys
+    assert len(delivered) == 3 and all(photo.protect_content for photo in delivered)
+    messages = client.chat.call_args.kwargs["messages"]
+    assert "private-image" not in str(messages)
+    assert json.loads(messages[-2]["content"])["sent"] == keys
+
+
+def test_camera_failures_and_repeated_request(make_context):
+    ctx = make_context()
+    ctx.user_text = "Надішли знімки камер"
+    ctx.attachment_callback = Mock()
+    keys = ["camera.offline", "camera.broken", "camera.good"]
+    states = [
+        {"entity_id": key, "state": state, "attributes": {}}
+        for key, state in zip(keys, ["unavailable", "idle", "idle"], strict=True)
+    ]
+    with (
+        patch.object(ha_client, "get_state", side_effect=states),
+        patch.object(
+            ha_client,
+            "get_camera_image",
+            side_effect=[ha_client.HomeAssistantUnavailable("offline"), ("image/jpeg", b"jpeg")],
+        ) as get,
+    ):
+        result = invoke_tool("send_camera_snapshots", {"entity_ids": keys}, ctx)
+        invoke_tool("send_camera_snapshots", {"entity_ids": keys}, ctx)
+    assert result["sent"] == ["camera.good"]
+    assert set(result["failed"]) == set(keys[:2])
+    assert get.call_count == 2
+    ctx.attachment_callback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "text,key,telegram",
+    [
+        ("Які камери працюють?", "camera.door", True),
+        ("Не надсилай фото", "camera.door", True),
+        ("Фото", "light.room", True),
+        ("Фото", "camera.door", False),
+    ],
+)
+def test_camera_requires_photo_request_valid_id_and_delivery(make_context, text, key, telegram):
+    ctx = make_context()
+    ctx.user_text = text
+    if telegram:
+        ctx.attachment_callback = Mock()
+    with patch.object(ha_client, "get_state") as states:
+        assert "error" in invoke_tool("send_camera_snapshots", {"entity_ids": [key]}, ctx)
+    states.assert_not_called()
+
+
 @pytest.mark.parametrize("target,expected", [(18, True), (21, False), (None, None)])
 def test_confirm_temperature_by_target_not_mode(target, expected):
     context = ToolContext(Settings(), lambda *_: True)
