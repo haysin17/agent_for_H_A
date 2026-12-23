@@ -171,7 +171,8 @@ class Dialog:
                 text = f"{result_text(result)}\n{details}"
                 if result.get("confirmed") and "temperature" in data:
                     unit = (state.get("attributes") or {}).get("temperature_unit", "")
-                    text = f"✅ {name} · задано {data['temperature']} {unit}".rstrip()
+                    status = "уже встановлено" if result.get("changed") is False else "задано"
+                    text = f"✅ {name} · {status} {data['temperature']} {unit}".rstrip()
                 if not self.edit(question.message_id, text):
                     self.send(text)
                 context.reported_result = text

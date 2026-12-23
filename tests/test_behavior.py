@@ -76,6 +76,21 @@ def test_bathroom_temperature_after_model_asks_again(query, count):
         assert keys[0] in str(client.chat.call_args.kwargs["messages"])
 
 
+def test_last_step_temperature_search_offers_choice_without_write():
+    client = Mock()
+    client.chat.return_value = reply(answer="Уточни пристрій")
+    ctx = ToolContext(Settings(max_steps=1), Mock(return_value=True))
+    with (
+        patch.object(ha_client, "get_states", return_value=list(home().values())),
+        patch.object(ha_client, "call_service") as post,
+    ):
+        answer = run_agent("Задай у ванній 16 градусів", [], client, ctx.settings, context=ctx)
+    assert "climate.bathroom" in answer and ctx.temperature_choice == 16
+    client.chat.assert_called_once()
+    ctx.confirmation_callback.assert_not_called()
+    post.assert_not_called()
+
+
 @pytest.mark.parametrize("limit,expected_prompts", [(3500, 1), (150, 0)])
 def test_bathroom_fallback_respects_visible_list_and_refusal(limit, expected_prompts):
     client = Mock()

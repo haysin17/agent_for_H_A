@@ -515,18 +515,22 @@ def _alerts(runtime, dialog, ctx, action=None, *args):
                 [("◀ Мої правила", ("alerts", "list")), HOME],
             ],
         )
-    try:
-        if action == "save":
-            monitor.configure(dialog.chat_id, *args)
-        elif action in ("on", "off", "quiet"):
-            monitor.subscribe(dialog.chat_id, action)
-    except OSError:
-        raise MenuError("Не вдалося зберегти налаштування сповіщень.") from None
     return _alert_menu(dialog, monitor, action, args)
 
 
 def _alert_menu(dialog, monitor, action, args):
-    labels = {"off": "Вимкнено", "on": "Увімкнено", "quiet": "Уночі без звуку"}
+    try:
+        if action == "save":
+            monitor.configure(dialog.chat_id, *args)
+        elif action == "quiet":
+            monitor.set_quiet(dialog.chat_id, args[0])
+        elif action in ("on", "off"):
+            monitor.subscribe(dialog.chat_id, action)
+    except OSError:
+        raise MenuError("Не вдалося зберегти налаштування сповіщень.") from None
+    labels = {"off": "Вимкнено", "on": "Увімкнено"}
+    quiet = monitor.quiet(dialog.chat_id)
+    toggle = "Вимкнути" if quiet else "Увімкнути"
     text = f"🔔 Сповіщення · правил {len(monitor.rules(dialog.chat_id))}\nВибери подію, щоб додати правило."
     text += "\n\nДоступність HA · " + labels[monitor.mode(dialog.chat_id)]
     text += "\nНічний режим приглушує всі сповіщення з 22 до 8."
@@ -539,7 +543,7 @@ def _alert_menu(dialog, monitor, action, args):
             [("📋 Мої правила", ("alerts", "list"))],
             *[kinds[i : i + 2] for i in range(0, len(kinds), 2)],
             [("Сповіщати про HA", ("alerts", "on")), ("Вимкнути сповіщення HA", ("alerts", "off"))],
-            [("HA + нічний режим", ("alerts", "quiet"))],
+            [(f"{toggle} нічний режим", ("alerts", "quiet", not quiet))],
             [HOME],
         ],
     )

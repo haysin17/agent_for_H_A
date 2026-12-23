@@ -136,8 +136,9 @@ def test_bot_keeps_subscriptions_and_cursor_across_working_directories(tmp_path,
     monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "42")
     settings = Settings.from_env()
     path = folder / "telegram-1.json"
+    folder.mkdir()
+    path.write_text('{"users":{"42":{"mode":"quiet","since":123}}}', encoding="utf-8")
     monitor = Availability(settings, path)
-    monitor.subscribe(42, "quiet")
     assert monitor.accept(12)
     monkeypatch.chdir(tmp_path)
     with (
@@ -154,7 +155,8 @@ def test_bot_keeps_subscriptions_and_cursor_across_working_directories(tmp_path,
         telegram_bot.run_telegram_bot(settings, Mock())
     show.assert_not_called()
     restored = Availability(settings, path)
-    assert restored.mode(42) == "quiet"
+    assert restored.mode(42) == "on" and restored.quiet(42)
+    assert restored.data["users"]["42"]["since"] == 123
     assert not restored.accept(13)
     assert not (tmp_path / ".ha-agent").exists()
 
@@ -306,13 +308,13 @@ def requested(*args, context, **kwargs):
     return str(invoke_tool("call_service", SWITCH, context))
 
 
-@pytest.mark.parametrize("updated", [True, False])
-def test_telegram_waits_for_setpoint_and_reports_once(runtime, updated):
+@pytest.mark.parametrize("initial,updated", [(15, True), (15, False), (18, True)])
+def test_telegram_waits_for_setpoint_and_reports_once(runtime, initial, updated):
     key = "climate.room"
     before = {
         "entity_id": key,
         "state": "heat",
-        "attributes": {"temperature": 15, "current_temperature": 7, "temperature_unit": "°C"},
+        "attributes": {"temperature": initial, "current_temperature": 7, "temperature_unit": "°C"},
     }
     after = {**before, "attributes": {**before["attributes"], "temperature": 18}}
 
@@ -347,7 +349,7 @@ def test_telegram_waits_for_setpoint_and_reports_once(runtime, updated):
             runtime.dispatch(click(2, token))
             drain(runtime)
     post.assert_called_once()
-    assert read.call_count >= 4
+    assert read.call_count >= (3 if initial == 18 else 4)
     runtime.bot.send_message.assert_called_once()
     edits = [
         c.args[1]["text"]
@@ -357,6 +359,7 @@ def test_telegram_waits_for_setpoint_and_reports_once(runtime, updated):
     assert len(edits) == 1 and "прийня" not in edits[0]
     assert ("✅" in edits[0]) == updated
     assert ("18 °C" if updated else "не підтверджено") in edits[0]
+    assert ("уже встановлено" in edits[0]) == (initial == 18)
 
 
 @pytest.mark.parametrize("area", ["Санвузол", "Ванная"])
@@ -861,15 +864,21 @@ def test_alert_settings_and_failed_save(runtime):
     runtime.dispatch(message(1, "/alerts"))
     drain(runtime)
     assert runtime.monitor.mode(42) == "off"
-    choose(runtime, 2, ("alerts", "quiet"))
+    choose(runtime, 2, ("alerts", "quiet", True))
     drain(runtime)
-    assert Availability(runtime.settings, runtime.monitor.path).mode(42) == "quiet"
+    assert runtime.monitor.quiet(42) and runtime.monitor.mode(42) == "off"
+    choose(runtime, 3, ("alerts", "on"))
+    drain(runtime)
     with patch.object(runtime.monitor, "_save", side_effect=OSError()), pytest.raises(OSError):
         runtime.monitor.subscribe(42, "off")
-    assert runtime.monitor.mode(42) == "quiet"
-    choose(runtime, 3, ("alerts", "off"))
+    assert runtime.monitor.mode(42) == "on"
+    choose(runtime, 4, ("alerts", "off"))
     drain(runtime)
-    assert Availability(runtime.settings, runtime.monitor.path).mode(42) == "off"
+    restored = Availability(runtime.settings, runtime.monitor.path)
+    assert restored.mode(42) == "off" and restored.quiet(42)
+    choose(runtime, 5, ("alerts", "quiet", False))
+    drain(runtime)
+    assert not runtime.monitor.quiet(42)
 
 
 def test_only_ha_outage_and_recovery_once_even_after_restart(runtime):
@@ -886,7 +895,8 @@ def test_only_ha_outage_and_recovery_once_even_after_restart(runtime):
         monitor.subscribe(99, "on")
         monitor.check(bot)
         probe.assert_not_called()
-        monitor.subscribe(42, "quiet")
+        monitor.subscribe(42, "on")
+        monitor.set_quiet(42, True)
         clock.now.return_value.hour = 22
         for _ in range(3):
             monitor.check(bot)

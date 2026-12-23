@@ -1,11 +1,13 @@
 """Правила персональних сповіщень про пристрої Home Assistant."""
 
+import logging
 from math import isfinite
 
 from ..config import READ_DOMAINS, is_valid_entity_id
 from ..tools.camera import camera_available, camera_photo
 from ..tools.entities import is_temperature_state
 from ..tools.history import record_time
+from . import DeliveryUnknown
 
 LABELS = {
     "door": "🚪 Відчинені двері",
@@ -142,6 +144,9 @@ def deliver(bot, settings, chat, rule, text, states, silent):
             try:
                 photo = camera_photo(settings, camera, f"{text[:500]}\n📷 {camera}")
                 bot.send_attachment(chat, photo, silent=silent)
+                return
+            except DeliveryUnknown:
+                logging.getLogger(__name__).warning("Telegram не підтвердив доставку фото руху.")
                 return
             except RuntimeError:
                 pass

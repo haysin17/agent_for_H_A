@@ -44,6 +44,17 @@ def test_analysis_has_no_history_or_control_tools():
     assert "private" not in str(args) and len(history) == 1
 
 
+def test_invalid_camera_does_not_blame_vision_model():
+    client = Mock()
+    with (
+        patch.object(ha_client, "get_states", return_value=[DOOR]),
+        patch.object(ha_client, "get_camera_image", side_effect=ValueError("private")),
+    ):
+        answer = run_agent("Що видно на камері Вхід?", [], client, VISION)
+    assert "ID камери" in answer and "OLLAMA" not in answer and "private" not in answer
+    client.chat.assert_not_called()
+
+
 def test_disabled_and_ambiguous_do_not_capture():
     client = Mock()
     with (

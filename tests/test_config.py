@@ -40,6 +40,12 @@ def test_settings_repr_omits_secret_values():
     assert "telegram-secret" not in representation
 
 
+@pytest.mark.parametrize("url", ["ftp://ha.local", "http:///api", "http://[bad", "https://ha:bad"])
+def test_invalid_ha_url_rejected_at_startup(url):
+    with pytest.raises(RuntimeError, match="HA_URL"):
+        Settings(ha_url=url, ollama_host="test", ollama_key="test", ha_token="test").validate()
+
+
 def test_invalid_home_timezone_is_reported(monkeypatch):
     monkeypatch.setenv("HA_TIME_ZONE", "invalid/timezone")
     monkeypatch.setenv("WHISPER_MODEL", " local-model ")

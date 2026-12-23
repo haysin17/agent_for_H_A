@@ -50,6 +50,11 @@ def _load_state(path: Path) -> dict:
             or not _valid_timestamp(data.get("at"))
         ):
             raise ValueError
+        quiet = data.get("quiet", [])
+        if not isinstance(quiet, list) or any(
+            not isinstance(u, str) or str(int(u)) != u for u in quiet
+        ):
+            raise ValueError
         for user, entry in data["users"].items():
             if (
                 str(int(user)) != user
@@ -58,6 +63,9 @@ def _load_state(path: Path) -> dict:
                 or (entry.get("since") is not None and not _valid_timestamp(entry["since"]))
             ):
                 raise ValueError
+            if entry["mode"] == "quiet":
+                entry["mode"] = "on"
+                data.setdefault("quiet", []).append(user)
         _validate_rules(data.get("rules", {}))
         return data
     except FileNotFoundError:
@@ -77,7 +85,7 @@ class Availability:
         self.stop = Event()
         self.failures = 0
         self.data = _load_state(path)
-        self.users = self.data["users"]
+        self._pending = None
         self.zone = ZoneInfo(settings.home_timezone)
 
     def _save(self, data):
@@ -85,6 +93,29 @@ class Availability:
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(data), encoding="utf-8")
         temp.replace(self.path)
+
+    @property
+    def _current(self):
+        return self._pending or self.data
+
+    def _commit(self, *, background=False, **changes):
+        updated = dict(self._current, **changes)
+        try:
+            self._save(updated)
+        except OSError:
+            if not background:
+                raise
+            # Повторюємо запис стану, бо повідомлення вже могло бути доставлене.
+            if self._pending is None:
+                logger.error("Не вдалося зберегти стан сповіщень. Запис буде повторено.")
+            self._pending = updated
+        else:
+            self.data = updated
+            self._pending = None
+
+    def _retry_save(self):
+        if self._pending is not None:
+            self._commit(background=True)
 
     def accept(self, update_id: int) -> bool:
         # Telegram can restart numbering after a week of inactivity.
@@ -94,25 +125,42 @@ class Availability:
                 and time.time() - self.data.get("at", 0) < 604800
             ):
                 return False
-            updated = dict(self.data, last=update_id, at=time.time())
-            self._save(updated)
-            self.data = updated
+            self._commit(last=update_id, at=time.time())
             return True
 
     def mode(self, chat_id: int) -> str:
         with self.lock:
-            return self.users.get(str(chat_id), {}).get("mode", "off")
+            return "on" if str(chat_id) in self.data["users"] else "off"
+
+    def quiet(self, chat_id):
+        with self.lock:
+            return str(chat_id) in self.data.get("quiet", [])
+
+    def set_quiet(self, chat_id, enabled):
+        with self.lock:
+            quiet = set(self.data.get("quiet", []))
+            if enabled:
+                quiet.add(str(chat_id))
+            else:
+                quiet.discard(str(chat_id))
+            self._commit(quiet=sorted(quiet))
+
+    def _silent(self, user):
+        return user in self.data.get("quiet", []) and not 8 <= datetime.now(self.zone).hour < 22
 
     def subscribe(self, chat_id: int, mode: str) -> None:
+        if mode not in ("on", "off"):
+            raise ValueError("Некоректний режим підписки.")
         with self.lock:
-            users = self.users.copy()
+            users = self._current["users"].copy()
             key = str(chat_id)
+            if (key in users) == (mode == "on"):
+                return
             if mode == "off":
-                users.pop(key, None)
+                del users[key]
             else:
-                users[key] = dict(users.get(key, {}), mode=mode)
-            self._save(dict(self.data, users=users))
-            self.data["users"] = self.users = users
+                users[key] = {"mode": "on"}
+            self._commit(users=users)
 
     def rules(self, chat_id):
         with self.lock:
@@ -121,26 +169,30 @@ class Availability:
     def configure(self, chat_id, kind, key, value):
         user = str(chat_id)
         with self.lock:
-            rules = self.data.get("rules", {}).copy()
+            rules = self._current.get("rules", {}).copy()
             entries = [r for r in rules.get(user, []) if (r["kind"], r["key"]) != (kind, key)]
             if value is not None:
                 rule = {"kind": kind, "key": key, "value": value}
                 if not alerts.valid_rule(rule):
                     raise ValueError("Некоректне правило сповіщень.")
+                if any(
+                    r["kind"] == kind and r["key"] == key and r["value"] == value
+                    for r in rules.get(user, [])
+                ):
+                    return
                 entries.append(rule)
             if entries:
                 rules[user] = entries
             else:
                 rules.pop(user, None)
-            updated = dict(self.data, rules=rules)
-            self._save(updated)
-            self.data = updated
+            self._commit(rules=rules)
 
     def check_devices(self, bot):
         with self.lock:
+            self._retry_save()
             targets = [
                 (user, rule)
-                for user, entries in self.data.get("rules", {}).items()
+                for user, entries in self._current.get("rules", {}).items()
                 if int(user) in bot.allowed_user_ids
                 for rule in entries
             ]
@@ -172,24 +224,25 @@ class Availability:
         if updated == rule:
             return
         with self.lock:
-            if not any(r is rule for r in self.data["rules"].get(user, [])):
+            if not any(r is rule for r in self._current["rules"].get(user, [])):
                 return
+            silent = self._silent(user)
         if text:
-            silent = self.mode(int(user)) == "quiet" and not 8 <= datetime.now(self.zone).hour < 22
             try:
                 alerts.deliver(bot, self.settings, int(user), rule, text, states, silent)
             except RuntimeError:
                 logger.warning("Не вдалося доставити сповіщення про пристрій.")
                 return
         with self.lock:
-            if any(r is rule for r in self.data["rules"].get(user, [])):
-                rule.clear()
-                rule.update(updated)
-                self._save(self.data)
+            rules = self._current["rules"].copy()
+            if any(r is rule for r in rules.get(user, [])):
+                rules[user] = [updated if r is rule else r for r in rules[user]]
+                self._commit(background=True, rules=rules)
 
     def check(self, bot) -> None:
         with self.lock:
-            targets = [user for user in self.users if int(user) in bot.allowed_user_ids]
+            self._retry_save()
+            targets = [user for user in self._current["users"] if int(user) in bot.allowed_user_ids]
         if not targets:
             self.failures = 0
             return
@@ -210,11 +263,11 @@ class Availability:
 
     def _notify(self, bot, user, error):
         with self.lock:
-            subscription = self.users.get(user)
-            if subscription is None or bool(subscription.get("since")) == bool(error):
+            subscription = self._current["users"].get(user)
+            if subscription is None or (subscription.get("since") is not None) == bool(error):
                 return
             since = subscription.get("since")
-            silent = subscription["mode"] == "quiet" and not 8 <= datetime.now(self.zone).hour < 22
+            silent = self._silent(user)
         now = time.time()
         if error:
             text = f"🔴 Агент утратив доступ до Home Assistant. {error}"
@@ -227,9 +280,10 @@ class Availability:
             logger.warning("Не вдалося надіслати сповіщення про доступність HA.")
             return
         with self.lock:
-            if self.users.get(user) is subscription:
-                subscription["since"] = now if error else None
-                self._save(self.data)
+            users = self._current["users"].copy()
+            if users.get(user) is subscription:
+                users[user] = dict(subscription, since=now if error else None)
+                self._commit(background=True, users=users)
 
     def run(self, bot) -> None:
         next_api = next_devices = 0

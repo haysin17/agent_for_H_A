@@ -2,6 +2,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 READ_DOMAINS = frozenset(
@@ -104,8 +105,14 @@ class Settings:
             ZoneInfo(self.home_timezone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise RuntimeError("Перевір часовий пояс HA_TIME_ZONE.") from exc
-        if not self.ha_url:
-            raise RuntimeError("HA_URL не може бути порожнім.")
+        try:
+            url = urlsplit(self.ha_url)
+            if url.scheme not in ("http", "https") or not url.hostname or url.port == 0:
+                raise ValueError
+        except ValueError:
+            raise RuntimeError(
+                "Перевір HA_URL. Вкажи адресу HTTP або HTTPS із назвою хоста чи IP."
+            ) from None
         if self.ollama_ca_cert and not Path(self.ollama_ca_cert).is_file():
             raise RuntimeError("Файл OLLAMA_CA_CERT не знайдено.")
         if self.telegram_bot_token and not self.telegram_user_ids:

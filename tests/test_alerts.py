@@ -1,10 +1,12 @@
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from ha_agent import ha_client
 from ha_agent.config import Settings
 from ha_agent.telegram.availability import Availability
+from ha_agent.telegram_bot import TelegramBot
 
 
 def state(key, raw, device_class=None, **attrs):
@@ -92,7 +94,7 @@ def test_motion_silent_protected_photo_cooldown_and_fallback(monitor, bot):
     motion = state("binary_sensor.motion", "on", "motion")
     camera = state("camera.entry", "idle")
     monitor.configure(42, "motion", motion["entity_id"], camera["entity_id"])
-    monitor.subscribe(42, "quiet")
+    monitor.set_quiet(42, True)
     with (
         patch.object(ha_client, "get_states", return_value=[motion, camera]),
         patch.object(
@@ -105,6 +107,7 @@ def test_motion_silent_protected_photo_cooldown_and_fallback(monitor, bot):
     ):
         clock.now.return_value.hour = 23
         for value in ["on", "on", "off", "on", "on", "off", "on"]:
+            monitor.configure(42, "motion", motion["entity_id"], camera["entity_id"])
             motion["state"] = value
             monitor.check_devices(bot)
     assert photo.call_count == 2
@@ -115,6 +118,78 @@ def test_motion_silent_protected_photo_cooldown_and_fallback(monitor, bot):
     assert "private" not in monitor.path.read_text()
     bot.send_message.assert_called_once()
     assert "недоступний" in bot.send_message.call_args.args[1]
+
+
+def test_failed_state_save_does_not_block_or_repeat_alerts(monitor, bot):
+    for user in (42, 43):
+        monitor.subscribe(user, "on")
+        monitor.configure(user, "leak", "binary_sensor.water", "on")
+    before = monitor.path.read_bytes()
+    with (
+        patch.object(
+            ha_client,
+            "check_api_connection",
+            side_effect=ha_client.HomeAssistantUnavailable("down"),
+        ),
+        patch.object(
+            ha_client, "get_states", return_value=[state("binary_sensor.water", "on", "moisture")]
+        ),
+    ):
+        with patch.object(monitor, "_save", side_effect=OSError):
+            for _ in range(3):
+                monitor.check(bot)
+                monitor.check_devices(bot)
+            assert monitor.path.read_bytes() == before
+            assert monitor.data == Availability(monitor.settings, monitor.path).data
+            assert bot.send_message.call_count == 4
+        monitor.check_devices(bot)
+        restored = Availability(monitor.settings, monitor.path)
+        restored.check_devices(bot)
+        restored.check(bot)
+        restored.check(bot)
+    assert [c.args[0] for c in bot.send_message.call_args_list] == [42, 43, 42, 43]
+
+
+def test_quiet_change_during_delivery_keeps_outage(monitor, bot):
+    monitor.subscribe(42, "on")
+    bot.send_message.side_effect = lambda *a, **kw: monitor.set_quiet(42, True)
+    with patch.object(
+        ha_client, "check_api_connection", side_effect=ha_client.HomeAssistantUnavailable("down")
+    ):
+        for _ in range(3):
+            monitor.check(bot)
+    bot.send_message.assert_called_once()
+    assert monitor.quiet(42)
+
+
+@pytest.mark.parametrize(
+    "response,methods",
+    [
+        (httpx.ReadTimeout("timeout"), ["sendPhoto"]),
+        (httpx.Response(400), ["sendPhoto", "sendMessage"]),
+    ],
+)
+def test_motion_photo_fallback_only_after_rejection(monitor, response, methods):
+    monitor.configure(42, "motion", "binary_sensor.motion", "camera.entry")
+    bot = TelegramBot("1:dummy", {42})
+    with (
+        bot.http,
+        patch.object(
+            bot.http, "post", side_effect=[response, httpx.Response(200, json={"ok": True})]
+        ) as post,
+        patch.object(
+            ha_client,
+            "get_states",
+            return_value=[
+                state("binary_sensor.motion", "on", "motion"),
+                state("camera.entry", "idle"),
+            ],
+        ),
+        patch.object(ha_client, "get_camera_image", return_value=("image/jpeg", b"photo")),
+    ):
+        monitor.check_devices(bot)
+        monitor.check_devices(bot)
+    assert [c.args[0].rsplit("/", 1)[1] for c in post.call_args_list] == methods
 
 
 def test_no_subscribers_or_failed_ha_never_trigger_alerts(monitor, bot):

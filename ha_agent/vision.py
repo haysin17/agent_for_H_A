@@ -86,7 +86,10 @@ def describe_cameras(client, ctx, question, key=None):
 def _describe(client, ctx, camera, question):
     if not camera_available(camera.get("state")):
         return "Камера вимкнена або недоступна."
-    _, image = ha_client.get_camera_image(ctx.settings, camera["entity_id"])
+    try:
+        _, image = ha_client.get_camera_image(ctx.settings, camera["entity_id"])
+    except ValueError:
+        return "Не вдалося отримати знімок. Перевір ID камери в Home Assistant."
     with MODEL_SLOTS:
         if ctx.cancel.is_set():
             return "Запит скасовано."

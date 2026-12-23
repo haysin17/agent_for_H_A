@@ -156,7 +156,7 @@ def _temperature_choice(context, value, candidates):
     return f"Не вдалося однозначно зіставити кімнату з термостатом. Вкажи його ID для {value:g}°."
 
 
-def _temperature_fallback(context, messages, answer):
+def _temperature_fallback(context, messages, answer, *, last_step):
     """Уточнення від моделі не повинно зациклити однозначну команду."""
     match = re.fullmatch(
         r"(?:задай|встанови|установи)\s+(?:у|в|на)\s+(.+?)\s+"
@@ -179,7 +179,7 @@ def _temperature_fallback(context, messages, answer):
         result = invoke_tool("list_entities", args, context)
         if "error" in result:
             return result["error"]
-        if not result["total_matching"]:
+        if last_step or not result["total_matching"]:
             return _temperature_choice(context, value, [s["entity_id"] for s in result["entities"]])
         content = _serialize_tool_output(result, context.settings.max_tool_output_chars)
         messages[-1] = {
@@ -270,7 +270,9 @@ def run_agent(
                 if context.pending_thermostat
                 else context.reported_result or message.content or ""
             )
-            answer = _temperature_fallback(context, turn_messages, answer)
+            answer = _temperature_fallback(
+                context, turn_messages, answer, last_step=steps == settings.max_steps
+            )
             if answer is None:
                 continue
             break

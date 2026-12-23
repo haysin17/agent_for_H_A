@@ -15,7 +15,7 @@ from ollama import Client
 from .agent import run_agent
 from .config import Settings
 from .ha_client import HomeAssistantError
-from .telegram import menu, voice
+from .telegram import DeliveryUnknown, menu, voice
 from .telegram.availability import Availability
 from .telegram.dialog import Dialog
 from .tools import Attachment
@@ -60,14 +60,22 @@ class TelegramBot:
             )
         except (httpx.HTTPError, ValueError) as exc:
             # Текст винятку може містити URL з токеном бота.
-            raise RuntimeError(f"Telegram API {method} ({type(exc).__name__}).") from None
+            message = f"Telegram API {method} ({type(exc).__name__})."
+            if isinstance(exc, httpx.TransportError) and not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
+                raise DeliveryUnknown(message) from None
+            raise RuntimeError(message) from None
         if not response.is_success:
-            raise RuntimeError(f"Telegram API {method} (HTTP {response.status_code}).")
+            error = DeliveryUnknown if response.status_code >= 500 else RuntimeError
+            raise error(f"Telegram API {method} (HTTP {response.status_code}).")
         try:
             result = response.json()
         except ValueError:
-            raise RuntimeError(f"Telegram API {method} повернув некоректний JSON.") from None
-        if not isinstance(result, dict) or not result.get("ok"):
+            raise DeliveryUnknown(f"Telegram API {method} повернув некоректний JSON.") from None
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise DeliveryUnknown(f"Telegram API {method} повернув некоректну відповідь.")
+        if not result["ok"]:
             raise RuntimeError(f"Telegram API відхилив запит {method}.")
         return result.get("result")
 
