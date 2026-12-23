@@ -6,7 +6,7 @@ _ROOM_FORMS = {
     "вітальня": "вітальня вітальні вітальню зал зала залі залу livingroom",
     "кухня": "кухня кухні кухню kitchen",
     "спальня": "спальня спальні спальню bedroom",
-    "ванна": "ванна ванній ванної ванну bathroom",
+    "ванна": "ванна ванній ванної ванну bathroom vanna vannaya vannaia ванная ванной",
     "дитяча": "дитяча дитячій дитячої дитячу nursery",
     "кабінет": "кабінет кабінеті кабінету office",
     "коридор": "коридор коридорі коридору corridor",
@@ -23,7 +23,8 @@ _FORMS = {word: room for room, forms in _ROOM_FORMS.items() for word in forms.sp
 
 def _phrase(text):
     text = re.sub(r"\bliving[ -]+room\b", "livingroom", text.casefold().replace("_", " "))
-    return " ".join(_FORMS.get(word, word) for word in re.findall(r"[^\W_]+", text))
+    phrase = " ".join(_FORMS.get(word, word) for word in re.findall(r"[^\W_]+", text))
+    return re.sub(r"\bванна (?:кімнат[аіиу]|комнат[аеыу])\b", "ванна", phrase)
 
 
 def _normalize_search(value):

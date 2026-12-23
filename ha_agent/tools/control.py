@@ -204,13 +204,18 @@ def _execute(
         {},
     )
     result = _result(state, after, service, data)
-    if result["confirmed"] is not True:
+    for delay in (0, *context.verification_delays):
+        if result["confirmed"] is True or context.cancel.is_set():
+            break
+        if delay and context.cancel.wait(delay):
+            break
         try:
             current = context.read_state(entity_id, refresh=True)
         except (ha_client.HomeAssistantError, ValueError):
-            current = None
-        if current:
-            result = _result(state, current, service, data)
+            break
+        if not current:
+            break
+        result = _result(state, current, service, data)
     return {"ok": True, "entity_id": entity_id, **result}
 
 

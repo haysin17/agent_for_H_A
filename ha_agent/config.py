@@ -50,6 +50,7 @@ class Settings:
     max_tool_output_chars: int = 3500
     state_dir: Path = Path(".ha-agent")
     ha_dashboard_url: str = ""
+    vision_model: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -61,6 +62,7 @@ class Settings:
             ollama_key=os.getenv("OLLAMA_KEY", "").strip(),
             ollama_ca_cert=(cert or "").strip() or None,
             model=os.getenv("OLLAMA_MODEL", "qwen3:14b").strip(),
+            vision_model=os.getenv("OLLAMA_VISION_MODEL", "").strip(),
             ha_url=os.getenv("HA_URL", "http://homeassistant:8123").rstrip("/"),
             ha_dashboard_url=os.getenv("HA_DASHBOARD_URL", "").strip(),
             ha_token=os.getenv("HA_TOKEN", "").strip(),

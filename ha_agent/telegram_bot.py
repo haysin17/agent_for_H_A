@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import signal
 import time
 import traceback
@@ -85,11 +86,15 @@ class TelegramBot:
             result = self._api_call("sendMessage", payload)
         return result
 
-    def send_attachment(self, chat_id: int, attachment: Attachment, reply_markup=None) -> dict:
+    def send_attachment(
+        self, chat_id: int, attachment: Attachment, reply_markup=None, *, silent=False
+    ) -> dict:
         is_photo = attachment.media_type in {"image/jpeg", "image/png"}
         method = "sendPhoto" if is_photo else "sendDocument"
         field = "photo" if is_photo else "document"
         payload = {"chat_id": chat_id, "caption": attachment.caption}
+        if silent:
+            payload["disable_notification"] = "true"
         if reply_markup:
             payload["reply_markup"] = json.dumps(reply_markup)
         if attachment.protect_content:
@@ -241,12 +246,13 @@ class TelegramRuntime:
                 self.active -= 1
 
     def _handle(self, dialog, cancel, message, action):
+        target, dialog.temperature_choice = dialog.temperature_choice, None
         text = (message.get("text") or "").strip()
         note = message.get("voice")
-        ctx = dialog.context(self.settings, cancel, voice=bool(note))
+        ctx = dialog.context(self.settings, cancel, voice=bool(note), menu=bool(action))
         if not action and text.startswith("/"):
             action = (text.split(maxsplit=1)[0].split("@", 1)[0][1:].lower(),)
-            if action[0] in {"device", "devices", "plot", "write"}:
+            if action[0] in {"device", "devices", "plot", "write", "vision", "thermostats"}:
                 action = ("help",)
         if action:
             return menu.show(self, dialog, ctx, action)
@@ -254,6 +260,16 @@ class TelegramRuntime:
             text = voice.transcribe(self.bot, note, self.settings)
         if not text or cancel.is_set():
             return
+        if (
+            target is not None
+            and time.monotonic() < dialog.expires
+            and re.fullmatch(r"термостат(?:\s+(?:у|в|на)\s+[а-яіїєґ’' -]+)?[.!]?", text.casefold())
+        ):
+            return menu.show(self, dialog, ctx, ("thermostats", target))
+        return self._ask(dialog, ctx, text)
+
+    def _ask(self, dialog, ctx, text):
+        cancel = ctx.cancel
         history = dialog.history.copy()
         try:
             answer = run_agent(
@@ -271,12 +287,15 @@ class TelegramRuntime:
                 if ctx.attempted_writes
                 else "Перевір /status. Без Ollama доступні /temperature та інші команди /menu."
             )
-            if not cancel.is_set():
+            if not cancel.is_set() and not ctx.reported_result:
                 self._reply(dialog, f"Немає відповіді від Ollama. {hint}")
             return
         if not cancel.is_set():
             dialog.history = history
-            dialog.send(answer)
+            if ctx.temperature_choice is not None:
+                return menu.show(self, dialog, ctx, ("thermostats", ctx.temperature_choice))
+            if not ctx.reported_result or ctx.reported_result != answer:
+                dialog.send(answer)
 
     def close(self):
         self.monitor.stop.set()

@@ -3,7 +3,6 @@ import logging
 import re
 import ssl
 from collections.abc import Callable
-from threading import BoundedSemaphore
 from time import perf_counter
 
 import httpx
@@ -13,10 +12,10 @@ from .config import CLIMATE_SERVICES, Settings
 from .prompts import SYSTEM
 from .tools import Attachment, ToolContext, invoke_tool, ollama_tools
 from .tools.registry import REPORT_TOOLS
+from .vision import MODEL_SLOTS, camera_question, describe_cameras
 
 logger = logging.getLogger(__name__)
 OLLAMA_TOOLS = ollama_tools()
-MODEL_SLOTS = BoundedSemaphore(2)
 
 
 def build_client(settings: Settings) -> ollama.Client:
@@ -99,8 +98,7 @@ def _stop_reason(result: dict) -> str | None:
         return result["error"]
     if result["confirmed"] is not True:
         return (
-            f"Home Assistant прийняв команду для {result['entity_id']}, "
-            "але потрібний стан не підтверджено. Перевір стан пристрою."
+            f"Виконання команди для {result['entity_id']} не підтверджено. Перевір стан пристрою."
         )
     return None
 
@@ -112,6 +110,7 @@ def _run_tools(calls, messages: list, context: ToolContext) -> str | None:
     if context.tool_calls + len(calls) > context.settings.max_tool_calls:
         return "Вичерпано ліміт викликів інструментів. Поточний пакет пропущено. Попередні дії могли виконатися."
     for index, call in enumerate(calls):
+        context.reported_result = ""
         context.tool_calls += 1
         name = call.function.name
         arguments = dict(call.function.arguments)
@@ -141,12 +140,85 @@ def _run_tools(calls, messages: list, context: ToolContext) -> str | None:
                 context.pending_thermostat = not output["ok"]
             reason = _stop_reason(output)
             if reason:
+                reason = context.reported_result or reason
                 if any(rest.function.name == "call_service" for rest in calls[index + 1 :]):
                     reason += " Решту команд у цьому пакеті пропущено."
                 return reason
     if pending_ids is not None:
         context.climate_entity_ids = pending_ids
     return None
+
+
+def _temperature_choice(context, value, candidates):
+    context.temperature_choice = value
+    if candidates:
+        return f"Обери термостат для {value:g}° — " + ", ".join(candidates[:6]) + "."
+    return f"Не вдалося однозначно зіставити кімнату з термостатом. Вкажи його ID для {value:g}°."
+
+
+def _temperature_fallback(context, messages, answer):
+    """Уточнення від моделі не повинно зациклити однозначну команду."""
+    match = re.fullmatch(
+        r"(?:задай|встанови|установи)\s+(?:у|в|на)\s+(.+?)\s+"
+        r"(температуру\s+)?(\d{1,2}(?:[.,]\d)?)\s*(градус(?:и|ів)?|°[сc]?)?[.!]?",
+        context.user_text.strip().casefold(),
+    )
+    if not match or not (match[2] or match[4]) or context.attempted_writes or context.read_only:
+        return answer
+    room = match[1]
+    value = float(match[3].replace(",", "."))
+    if value.is_integer():
+        value = int(value)
+    if not 5 <= value <= 30:
+        return "Вкажи температуру від 5 до 30 градусів."
+    if context.pending_thermostat or context.tool_calls >= context.settings.max_tool_calls:
+        return answer
+    if context.climate_entity_ids is None:
+        context.tool_calls += 1
+        args = {"domain": "climate", "search": room}
+        result = invoke_tool("list_entities", args, context)
+        if "error" in result:
+            return result["error"]
+        if not result["total_matching"]:
+            return _temperature_choice(context, value, [s["entity_id"] for s in result["entities"]])
+        content = _serialize_tool_output(result, context.settings.max_tool_output_chars)
+        messages[-1] = {
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "list_entities", "arguments": args}}],
+        }
+        messages.append({"role": "tool", "tool_name": "list_entities", "content": content})
+        context.climate_entity_ids = frozenset(
+            row["entity_id"] for row in json.loads(content).get("entities", [])
+        )
+        return None
+    candidates = [
+        s["entity_id"]
+        for s in context.states()
+        if s["entity_id"].startswith("climate.")
+        and context.areas.matches(
+            room, s["entity_id"], (s.get("attributes") or {}).get("friendly_name") or ""
+        )
+    ]
+    if len(candidates) != 1 or candidates[0] not in context.climate_entity_ids:
+        return _temperature_choice(context, value, candidates)
+    key = candidates[0]
+    context.tool_calls += 1
+    result = invoke_tool(
+        "call_service",
+        {
+            "domain": "climate",
+            "service": "set_temperature",
+            "entity_id": key,
+            "data": {"temperature": value},
+        },
+        context,
+    )
+    return (
+        context.reported_result
+        or result.get("error")
+        or _stop_reason(result)
+        or f"✅ {key} · задано {value:g}°"
+    )
 
 
 def run_agent(
@@ -160,6 +232,8 @@ def run_agent(
     context: ToolContext | None = None,
 ) -> str:
     started = perf_counter()
+    if camera_question(user_text):
+        return describe_cameras(client, context or ToolContext(settings), user_text)
     if not history:
         history.append({"role": "system", "content": SYSTEM})
     trim_history(history, settings.max_history_turns)
@@ -194,8 +268,11 @@ def run_agent(
             answer = (
                 "Налаштування термостата не змінено. Уточни, будь ласка, назву термостата чи кімнати."
                 if context.pending_thermostat
-                else message.content or ""
+                else context.reported_result or message.content or ""
             )
+            answer = _temperature_fallback(context, turn_messages, answer)
+            if answer is None:
+                continue
             break
         answer = _run_tools(message.tool_calls, turn_messages, context)
         if context.cancel.is_set():

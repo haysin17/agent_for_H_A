@@ -27,12 +27,15 @@ class ToolContext:
     climate_entity_ids: frozenset[str] | None = None
     attempted_writes: set[str] = field(default_factory=set)
     pending_thermostat: bool = False
+    temperature_choice: float | None = None
     user_text: str = field(default="", repr=False)
     tool_calls: int = 0
     cancel: Event = field(default_factory=Event, repr=False)
     confirm_all: bool = False
     read_only: bool = False
     result_callback: Callable[[dict], None] | None = None
+    verification_delays: tuple[int, ...] = ()
+    reported_result: str = ""
     attachment_callback: Callable[[Attachment], object] | None = None
     attempted_snapshots: set[str] = field(default_factory=set)
     _states: list[dict] | None = field(default=None, repr=False)

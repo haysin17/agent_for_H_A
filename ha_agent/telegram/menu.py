@@ -12,6 +12,8 @@ from ..tools.analytics import MAX_SENSORS
 from ..tools.camera import camera_available, camera_photo
 from ..tools.entities import supported_hvac_modes, supports_brightness
 from ..tools.history import chart
+from ..vision import describe_cameras
+from . import alerts
 from .dialog import HVAC_LABELS, result_text
 
 
@@ -25,7 +27,7 @@ MENU = [
     [("🌡 Температура", ("temperature",)), ("🌤 Погода", ("weather",))],
     [("💡 Освітлення", ("lights",)), ("🔥 Опалення", ("climate",))],
     [("📈 Графіки", ("charts",)), ("📷 Камери", ("cameras",))],
-    [("🔔 Доступність HA", ("alerts",)), ("⚙️ Система", ("status",))],
+    [("🔔 Сповіщення", ("alerts",)), ("⚙️ Система", ("status",))],
     [("📊 Звіт", ("report",)), ("Датчики", ("sensors",))],
     [("🔌 Вимикачі", ("switches",)), ("Довідка", ("help",))],
 ]
@@ -41,7 +43,7 @@ HELP = """🏠 Команди
 /charts — графіки за 6–168 год
 /report — звіт за 24 години, вчора або 7 днів
 /sensors — вибір датчиків для порівняння
-/alerts — доступність Home Assistant
+/alerts — сповіщення про пристрої та доступність HA
 /reset — очистити діалог
 /cancel — скасувати запит і чергу
 
@@ -99,7 +101,7 @@ def _name(item):
     return name[:54]
 
 
-def _page(dialog, title, rows, route, page):
+def _page(dialog, title, rows, route, page=0):
     start = page * 8
     visible = rows[start : start + 8]
     nav = []
@@ -110,13 +112,15 @@ def _page(dialog, title, rows, route, page):
     dialog.send(title if rows else title + " · немає доступних пристроїв", visible + [nav + [HOME]])
 
 
-def _devices(dialog, ctx, domain, page=0):
+def _devices(dialog, ctx, domain, page=0, target=None):
     result = _items(ctx, domain)
     rows = []
     for item in result["entities"]:
         key = item["entity_id"]
-        label = f"{_name(item)} · {item['state']}"
-        rows.append([(label, ("device", key))])
+        if target is not None:
+            rows.append([(f"{_name(item)} · {key}", ("write", key, "set_temperature", target))])
+        else:
+            rows.append([(f"{_name(item)} · {item['state']}", ("device", key))])
     title = {
         "light": "💡 Світло",
         "switch": "🔌 Вимикачі",
@@ -124,11 +128,15 @@ def _devices(dialog, ctx, domain, page=0):
         "camera": "📷 Вибери камеру для знімка",
         "weather": "🌤 Погода",
     }[domain]
+    if target is not None:
+        dialog.temperature_choice = target
+        title = f"🌡 Обери термостат для {target:g}°. Після вибору підтвердь зміну."
     if result["truncated"]:
         title += " · перші 100"
     if domain == "weather" and len(rows) == 1:
         return _device(dialog, ctx, result["entities"][0]["entity_id"])
-    _page(dialog, title, rows, ("devices", domain), page)
+    route = ("devices", domain) if target is None else ("thermostats", target)
+    _page(dialog, title, rows, route, page)
 
 
 def _temperature(dialog, ctx):
@@ -214,6 +222,8 @@ def _camera(dialog, ctx, key, name, state, attrs):
     ]
     if not camera_available(state):
         return dialog.send(f"📷 {name}\nКамера вимкнена або недоступна.", rows)
+    if ctx.settings.vision_model:
+        rows.insert(0, [("🔎 Аналіз нового кадру", ("vision", key))])
     caption = f"📷 {name}\n{key}"
     features = attrs.get("supported_features")
     if state == "streaming" or (type(features) is int and features & CAMERA_STREAM):
@@ -425,18 +435,111 @@ def _report(dialog, ctx, period="day", selected=()):
     )
 
 
-def _alerts(runtime, dialog, mode=None):
+def _alert_sources(dialog, ctx, kind, sensor=None, page=0):
+    category = "camera" if sensor else kind
+    rows = []
+    for state in ctx.states():
+        if not alerts.eligible(category, state):
+            continue
+        key = state["entity_id"]
+        name = _name(
+            {
+                "entity_id": key,
+                "name": (state.get("attributes") or {}).get("friendly_name"),
+                **ctx.areas.metadata(key),
+            }
+        )
+        action = (
+            ("alerts", "confirm", kind, sensor, key) if sensor else ("alerts", "options", kind, key)
+        )
+        rows.append([(name, action)])
+    title = "Вибери камеру для фото" if sensor else alerts.LABELS[kind] + " · вибери пристрій"
+    if not rows:
+        title += "\nНемає сумісних пристроїв."
+    rows.append([("◀ Сповіщення", ("alerts",))])
+    _page(dialog, title, rows, ("alerts", "sources", kind, sensor), page)
+
+
+def _alert_options(dialog, ctx, kind, key):
+    if kind == "motion":
+        return _alert_sources(dialog, ctx, kind, key)
+    if kind == "leak":
+        return _alert_confirm(dialog, kind, key, "on")
+    choices = [
+        (alerts.option_text(kind, v), ("alerts", "confirm", kind, key, v))
+        for v in alerts.OPTIONS[kind]
+    ]
+    rows = [choices[i : i + 2] for i in range(0, len(choices), 2)]
+    title = {"power": "Який стан означає втрату живлення?", "cold": "Вибери поріг температури"}.get(
+        kind, "Через скільки часу сповістити?"
+    )
+    dialog.send(f"{title}\n{key}", [*rows, [("◀ Сповіщення", ("alerts",)), HOME]])
+
+
+def _alert_confirm(dialog, kind, key, value):
+    detail = alerts.option_text(kind, value)
+    if kind == "motion":
+        detail = f"При виявленні руху надсилати фото з {value} у цей чат."
+    dialog.send(
+        f"{alerts.LABELS[kind]}\n{key}\n{detail}".rstrip(),
+        [[("✅ Зберегти", ("alerts", "save", kind, key, value)), ("Скасувати", ("alerts",))]],
+    )
+
+
+def _alerts(runtime, dialog, ctx, action=None, *args):
     monitor = runtime.monitor
-    if mode:
-        monitor.subscribe(dialog.chat_id, mode)
+    if action == "sources":
+        return _alert_sources(dialog, ctx, *args)
+    if action == "options":
+        return _alert_options(dialog, ctx, *args)
+    if action == "confirm":
+        return _alert_confirm(dialog, *args)
+    if action == "list":
+        rows = []
+        for rule in monitor.rules(dialog.chat_id):
+            kind, key, value = rule["kind"], rule["key"], rule["value"]
+            label = f"{alerts.LABELS[kind]} · {key} {alerts.option_text(kind, value)}"
+            rows.append([(label, ("alerts", "detail", kind, key, value))])
+        title = "Мої правила · вибери для перегляду" if rows else "Правил ще немає."
+        rows.append([("◀ Сповіщення", ("alerts",))])
+        return _page(dialog, title, rows, ("alerts", "list"), *args)
+    if action == "detail":
+        kind, key, value = args
+        return dialog.send(
+            f"{alerts.LABELS[kind]}\n{key}\n{alerts.option_text(kind, value)}",
+            [
+                [
+                    ("Змінити", ("alerts", "options", kind, key)),
+                    ("Видалити", ("alerts", "save", kind, key, None)),
+                ],
+                [("◀ Мої правила", ("alerts", "list")), HOME],
+            ],
+        )
+    try:
+        if action == "save":
+            monitor.configure(dialog.chat_id, *args)
+        elif action in ("on", "off", "quiet"):
+            monitor.subscribe(dialog.chat_id, action)
+    except OSError:
+        raise MenuError("Не вдалося зберегти налаштування сповіщень.") from None
+    return _alert_menu(dialog, monitor, action, args)
+
+
+def _alert_menu(dialog, monitor, action, args):
     labels = {"off": "Вимкнено", "on": "Увімкнено", "quiet": "Уночі без звуку"}
-    text = "🔔 Доступність Home Assistant · " + labels[monitor.mode(dialog.chat_id)]
-    text += "\nДві невдалі перевірки поспіль або відновлення доступу. Перевірка щохвилини."
+    text = f"🔔 Сповіщення · правил {len(monitor.rules(dialog.chat_id))}\nВибери подію, щоб додати правило."
+    text += "\n\nДоступність HA · " + labels[monitor.mode(dialog.chat_id)]
+    text += "\nНічний режим приглушує всі сповіщення з 22 до 8."
+    if action == "save":
+        text = ("Правило видалено." if args[-1] is None else "✅ Правило збережено.") + "\n" + text
+    kinds = [(label, ("alerts", "sources", kind)) for kind, label in alerts.LABELS.items()]
     dialog.send(
         text,
         [
-            [("Увімкнути", ("alerts", "on")), ("Вимкнути", ("alerts", "off"))],
-            [("Без звуку з 22 до 8", ("alerts", "quiet"))],
+            [("📋 Мої правила", ("alerts", "list"))],
+            *[kinds[i : i + 2] for i in range(0, len(kinds), 2)],
+            [("Сповіщати про HA", ("alerts", "on")), ("Вимкнути сповіщення HA", ("alerts", "off"))],
+            [("HA + нічний режим", ("alerts", "quiet"))],
             [HOME],
         ],
     )
@@ -453,6 +556,14 @@ def show(runtime, dialog, ctx, action: tuple):
     }
     if command in domains:
         return _devices(dialog, ctx, domains[command])
+    if command == "thermostats":
+        return _devices(dialog, ctx, "climate", *args[1:], target=args[0])
+    if command == "vision":
+        (key,) = args
+        text = describe_cameras(runtime.client, ctx, "Опиши, що видно на цьому кадрі.", key)
+        return dialog.send(
+            text, [[("🔄 Новий кадр", ("device", key)), ("◀ Камери", ("cameras",)), HOME]]
+        )
     handlers = {
         "devices": _devices,
         "device": _device,
@@ -468,7 +579,7 @@ def show(runtime, dialog, ctx, action: tuple):
     if command in ("start", "menu"):
         return dialog.send("🏠 Розумний будинок", MENU)
     if command == "alerts":
-        return _alerts(runtime, dialog, *args)
+        return _alerts(runtime, dialog, ctx, *args)
     if command == "reset":
         dialog.history.clear()
         return dialog.send("Історію розмови очищено.", [[HOME]])

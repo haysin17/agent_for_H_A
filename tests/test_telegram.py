@@ -306,6 +306,100 @@ def requested(*args, context, **kwargs):
     return str(invoke_tool("call_service", SWITCH, context))
 
 
+@pytest.mark.parametrize("updated", [True, False])
+def test_telegram_waits_for_setpoint_and_reports_once(runtime, updated):
+    key = "climate.room"
+    before = {
+        "entity_id": key,
+        "state": "heat",
+        "attributes": {"temperature": 15, "current_temperature": 7, "temperature_unit": "°C"},
+    }
+    after = {**before, "attributes": {**before["attributes"], "temperature": 18}}
+
+    def reply(name, args):
+        call = SimpleNamespace(function=SimpleNamespace(name=name, arguments=args))
+        return SimpleNamespace(message=SimpleNamespace(tool_calls=[call]))
+
+    runtime.client.chat.side_effect = [
+        reply("list_entities", {"domain": "climate"}),
+        reply(
+            "call_service",
+            {
+                "domain": "climate",
+                "service": "set_temperature",
+                "entity_id": key,
+                "data": {"temperature": 18},
+            },
+        ),
+        SimpleNamespace(message=SimpleNamespace(tool_calls=[], content="HA прийняв команду")),
+    ]
+    with (
+        patch.object(ha_client, "get_states", return_value=[before]),
+        patch.object(
+            ha_client, "get_state", side_effect=[before] * 3 + [after if updated else before] * 5
+        ) as read,
+        patch.object(ha_client, "call_service", return_value=[]) as post,
+    ):
+        runtime.dispatch(message(1, f"Задай {key} 18 градусів"))
+        dialog = runtime.chats[42, 42]
+        token = wait_button(dialog)
+        with patch.object(dialog.cancel, "wait", return_value=False):
+            runtime.dispatch(click(2, token))
+            drain(runtime)
+    post.assert_called_once()
+    assert read.call_count >= 4
+    runtime.bot.send_message.assert_called_once()
+    edits = [
+        c.args[1]["text"]
+        for c in runtime.bot._api_call.call_args_list
+        if c.args[0] == "editMessageText"
+    ]
+    assert len(edits) == 1 and "прийня" not in edits[0]
+    assert ("✅" in edits[0]) == updated
+    assert ("18 °C" if updated else "не підтверджено") in edits[0]
+
+
+@pytest.mark.parametrize("area", ["Санвузол", "Ванная"])
+def test_temperature_room_mismatch_offers_choice_without_losing_value(runtime, area):
+    key = "climate.termostat_vannaya"
+    bath = {
+        "entity_id": key,
+        "state": "heat",
+        "attributes": {"friendly_name": "t° ванная", "temperature": 18, "temperature_unit": "°C"},
+    }
+    kitchen = {**bath, "entity_id": "climate.kitchen", "attributes": {"friendly_name": "Кухня"}}
+    areas = ha_client.Areas(
+        [{"area_id": "bath", "name": area}], [], [{"entity_id": key, "area_id": "bath"}]
+    )
+    runtime.client.chat.return_value = SimpleNamespace(
+        message=SimpleNamespace(tool_calls=[], content="Уточни, який саме пристрій?")
+    )
+    with (
+        patch.object(ha_client, "get_states", return_value=[kitchen, bath]),
+        patch.object(ha_client, "get_areas", return_value=areas),
+        patch.object(ha_client, "get_state", return_value=bath),
+        patch.object(
+            ha_client, "call_service", return_value=[{**bath, "attributes": {"temperature": 16}}]
+        ) as post,
+    ):
+        runtime.dispatch(message(1, "задай у ванній 16 градусів"))
+        dialog = runtime.chats[42, 42]
+        if area == "Санвузол":
+            drain(runtime)
+            assert key in str(runtime.bot.send_message.call_args)
+            runtime.dispatch(message(2, "термостат у ванній"))
+            drain(runtime)
+            choose(runtime, 3, ("write", key, "set_temperature", 16))
+        wait_button(dialog)
+        post.assert_not_called()
+        assert "18 → 16 °C" in runtime.bot.send_message.call_args.args[1]
+        choose(runtime, 4, True)
+        drain(runtime)
+    post.assert_called_once_with(
+        runtime.settings, "climate", "set_temperature", {"entity_id": key, "temperature": 16}
+    )
+
+
 def test_old_confirmation_button_cannot_confirm_new_action(runtime):
     with (
         patch.object(telegram_bot, "run_agent", side_effect=requested),
@@ -426,10 +520,45 @@ def test_exception_log_includes_traceback_without_credentials():
     assert "ha-secret" not in details
 
 
+def last_card_edit(runtime):
+    edits = [
+        c.args[1] for c in runtime.bot._api_call.call_args_list if c.args[0] == "editMessageText"
+    ]
+    assert len(edits) == 1
+    assert edits[0]["reply_markup"]["inline_keyboard"]
+    return edits[0]["text"]
+
+
 def choose(runtime, i, action):
     dialog = runtime.chats[42, 42]
     token = next(k for k, v in dialog.buttons.items() if v == action)
     runtime.dispatch(click(i, token))
+
+
+def test_camera_analysis_button_uses_new_frame(runtime):
+    runtime.settings = Settings(vision_model="vision")
+    key = "camera.door"
+    state = {"entity_id": key, "state": "idle", "attributes": {}}
+    runtime.bot._api_call.return_value = {"message_id": 77}
+    runtime.client.chat.return_value.message.content = "Видно авто."
+    with (
+        patch.object(ha_client, "get_states", return_value=[state]),
+        patch.object(ha_client, "get_state", return_value=state),
+        patch.object(
+            ha_client,
+            "get_camera_image",
+            side_effect=[("image/jpeg", b"old"), ("image/jpeg", b"new")],
+        ),
+    ):
+        runtime.dispatch(message(1, "/cameras"))
+        drain(runtime)
+        choose(runtime, 2, ("device", key))
+        drain(runtime)
+        runtime.client.chat.assert_not_called()
+        choose(runtime, 3, ("vision", key))
+        drain(runtime)
+    assert runtime.client.chat.call_args.kwargs["messages"][-1]["images"] == [b"new"]
+    assert "Видно авто." in runtime.bot.send_message.call_args.args[1]
 
 
 def test_camera_click_and_refresh_send_fresh_private_photos(runtime, monkeypatch):
@@ -564,7 +693,7 @@ def test_switch_menu_requires_confirmation_and_refreshes(runtime, approve):
     if approve:
         post.assert_called_once_with(runtime.settings, "switch", "turn_on", {"entity_id": key})
         assert ("write", key, "turn_off") in dialog.buttons.values()
-        assert "увімкнено" in runtime.bot.send_message.call_args.args[1].casefold()
+        assert "увімкнено" in last_card_edit(runtime).casefold()
     else:
         post.assert_not_called()
     runtime.client.chat.assert_not_called()
@@ -668,7 +797,7 @@ def test_hvac_buttons_and_confirmation_use_supported_modes(
     post.assert_called_once_with(
         runtime.settings, "climate", "set_hvac_mode", {"entity_id": key, "hvac_mode": target}
     )
-    assert f"Режим · {new_label}" in runtime.bot.send_message.call_args.args[1]
+    assert f"Режим · {new_label}" in last_card_edit(runtime)
     runtime.client.chat.assert_not_called()
 
 
@@ -694,6 +823,38 @@ def test_unavailable_card_has_no_writes(runtime, key, status):
         menu.show(runtime, dialog, ToolContext(runtime.settings), ("device", key))
     assert ("device", key) in dialog.buttons.values()
     assert not any(a[0] == "write" for a in dialog.buttons.values())
+
+
+def test_motion_rule_menu_requires_save_and_can_remove(runtime):
+    key, camera = "binary_sensor.motion", "camera.door"
+    states = [
+        {"entity_id": key, "state": "off", "attributes": {"device_class": "motion"}},
+        {"entity_id": camera, "state": "idle", "attributes": {}},
+    ]
+    with (
+        patch.object(ha_client, "get_states", return_value=states),
+        patch.object(ha_client, "get_camera_image") as get,
+    ):
+        runtime.dispatch(message(1, "/alerts"))
+        drain(runtime)
+        for i, action in enumerate(
+            [
+                ("alerts", "sources", "motion"),
+                ("alerts", "options", "motion", key),
+                ("alerts", "confirm", "motion", key, camera),
+                ("alerts", "save", "motion", key, camera),
+                ("alerts", "list"),
+                ("alerts", "detail", "motion", key, camera),
+                ("alerts", "save", "motion", key, None),
+            ],
+            2,
+        ):
+            choose(runtime, i, action)
+            drain(runtime)
+            assert bool(runtime.monitor.rules(42)) == (5 <= i < 8)
+        get.assert_not_called()
+    assert not Availability(runtime.settings, runtime.monitor.path).rules(42)
+    runtime.client.chat.assert_not_called()
 
 
 def test_alert_settings_and_failed_save(runtime):

@@ -9,7 +9,7 @@ from ha_agent import ha_client
 from ha_agent.agent import run_agent
 from ha_agent.config import Settings
 from ha_agent.prompts import SYSTEM
-from ha_agent.tools import invoke_tool
+from ha_agent.tools import ToolContext, invoke_tool
 
 
 def reply(*calls, answer="Готово"):
@@ -26,6 +26,85 @@ def write(key, service="turn_on", **data):
         "entity_id": key,
         "data": data,
     }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "задай у ванній 16 градусів",
+        "задай у ванній температуру 16",
+        "задай у ванній кімнаті 16 градусів",
+    ],
+)
+@pytest.mark.parametrize("count", [1, 2])
+def test_bathroom_temperature_after_model_asks_again(query, count):
+    keys = [f"climate.unit_{i}" for i in range(count)]
+    states = [
+        {"entity_id": key, "state": "heat", "attributes": {"friendly_name": key, "temperature": 18}}
+        for key in keys + ["climate.kitchen"]
+    ]
+    confirm = Mock(return_value=True)
+    ctx = ToolContext(Settings(), confirm)
+    ctx.areas = ha_client.Areas(
+        [{"area_id": "bath", "name": "Ванна кімната"}],
+        [],
+        [{"entity_id": key, "area_id": "bath"} for key in keys],
+    )
+    client = Mock()
+    client.chat.return_value = reply(answer="Уточни, який саме пристрій?")
+    with (
+        patch.object(ha_client, "get_states", return_value=states),
+        patch.object(ha_client, "get_state", return_value=states[0]) as read,
+        patch.object(
+            ha_client,
+            "call_service",
+            return_value=[{**states[0], "attributes": {"temperature": 16}}],
+        ) as post,
+    ):
+        answer = run_agent(query, [], client, ctx.settings, context=ctx)
+    if count == 2:
+        post.assert_not_called()
+        confirm.assert_not_called()
+        assert all(key in answer for key in keys)
+    else:
+        confirm.assert_called_once()
+        assert read.call_count == 2
+        post.assert_called_once_with(
+            ctx.settings, "climate", "set_temperature", {"entity_id": keys[0], "temperature": 16}
+        )
+        assert "16" in answer
+        assert keys[0] in str(client.chat.call_args.kwargs["messages"])
+
+
+@pytest.mark.parametrize("limit,expected_prompts", [(3500, 1), (150, 0)])
+def test_bathroom_fallback_respects_visible_list_and_refusal(limit, expected_prompts):
+    client = Mock()
+    client.chat.side_effect = [
+        reply(("list_entities", {"domain": "climate"})),
+        reply(answer="Уточни, який саме пристрій?"),
+    ]
+    states = list(home().values())
+    bathroom = {
+        "entity_id": "climate.termostat_vanna",
+        "state": "heat",
+        "attributes": {"friendly_name": "Термостат"},
+    }
+    states = [s for s in states if s["entity_id"] != "climate.bathroom"] + [bathroom]
+    confirm = Mock(return_value=False)
+    with (
+        patch.object(ha_client, "get_states", return_value=states),
+        patch.object(ha_client, "get_state", return_value=bathroom),
+        patch.object(ha_client, "call_service") as post,
+    ):
+        run_agent(
+            "Задай у ванній 16 градусів",
+            [],
+            client,
+            Settings(max_tool_output_chars=limit),
+            confirmation_callback=confirm,
+        )
+    assert confirm.call_count == expected_prompts
+    post.assert_not_called()
 
 
 @pytest.mark.parametrize(
